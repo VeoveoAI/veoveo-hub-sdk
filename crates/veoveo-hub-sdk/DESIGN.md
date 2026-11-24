@@ -43,6 +43,12 @@ its registration while its process holds a live kernel instance on the login the
 registration grants. The Hub never uses an MCP request, an authentication failure,
 or a method rejection as a health signal.
 
+URL parsing uses the unmodified `url` 2.5.9 release, shared with the pinned
+core dependency. Its WHATWG-conforming `blob:` origin handling is nonrecursive
+and includes the fix for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html).
+The SDK's existing HTTP/HTTPS and allowed-origin admission remains in force;
+a parser upgrade confers no routing or caller authority.
+
 ## Domain Contract Ownership
 
 A server's library owns its public models and addresses and exposes them through an

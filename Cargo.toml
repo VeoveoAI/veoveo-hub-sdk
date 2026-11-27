@@ -12,16 +12,16 @@ publish = false
 
 [workspace.dependencies]
 # veoveo-core, pinned to one revision for every core crate.
-veoveo-audit-contract = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-fixtures = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-oauth = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-skills = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-store = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-task = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-task-contract = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-types = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-usage = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
-veoveo-usage-contract = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "9be8fac678163aae5cc76b87987282f739d5c2bc" }
+veoveo-audit-contract = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-fixtures = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-oauth = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-skills = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-store = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-task = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-task-contract = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-types = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-usage = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
+veoveo-usage-contract = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "d8b0e6fc857649b2c2dba081fce08946a33b6d97" }
 
 veoveo-hub-sdk = { path = "crates/veoveo-hub-sdk", default-features = false }
 veoveo-hub-sdk-fixture = { path = "crates/veoveo-hub-sdk-fixture" }
@@ -84,7 +84,7 @@ tower-http = { version = "0.7.0", features = ["fs", "trace", "cors"] }
 tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-url = "=2.5.8"
+url = "=2.5.9"
 uuid = { version = "1.24.1", features = ["serde", "v4", "v5", "v7"] }
 
 [workspace.lints.rust]

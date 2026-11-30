@@ -151,21 +151,39 @@ The grant's bearer serves the access token until a third of its lifetime remains
 Hub stops admitting it, then renews it. A renewal holds the grant's lock, an exclusive
 file lock on `<grants>/.<scheme>_<host>_<port>_<profile>.lock`, so one process renews at a time; a
 process waits up to 60 seconds for another to finish. Under the lock it reads the grant
-again: when another process has renewed it, it takes that access token and never sends
-the refresh token it held, which that process spent. Hub revokes the whole family when
-a spent refresh token returns after its successor's delivery window. Before it sends a
-refresh token, the CLI stores the grant without it, recording when the renewal was
-sent; the answer's grant then replaces that record. So a refresh token reaches the
-token endpoint at most once. A request that never connected restores the unsent token.
-A refusal, a lost answer or a process that ends mid-renewal leave a grant with no
-refresh token, which serves until its access token expires and then asks the person to
-sign in again. Hub would answer a repeat of a refresh token within its successor's
-delivery window with that same successor, but the CLI does not resend: the window is
-Hub's setting, not part of its metadata, and a repeat after it revokes the family. A
-lost answer therefore costs one new `login`.
+again: when another process has renewed it, or the person signed in again, it takes that
+access token and never sends the refresh token it held, which that process spent.
+
+A renewal keeps the sign-in through everything but the Hub's own refusal. The stored grant
+keeps its refresh token until a successor replaces it or the Hub refuses it:
+
+- **Never received.** A request that never connected, or one a gateway answered for a Hub
+  that was down, reached no token endpoint, so the refresh token is still good. A gateway's
+  answer is not the token endpoint's: that one always answers in RFC 6749's JSON.
+- **Answer lost.** A request that may have reached the token endpoint and got no usable
+  answer is sent again with the same refresh token after 0.2, 0.5 and 1 second, each
+  attempt bounded to 3 seconds. Hub answers a spent refresh token presented again within
+  its successor's delivery window, five seconds by default, with that same successor, so a
+  lost answer arrives on a repeat. The window is Hub's setting, not part of its metadata;
+  the repeats fit its default.
+- **Still no answer.** The grant keeps the refresh token, and the next renewal sends it
+  again. If the Hub had spent it, that repeat comes after the window, and the Hub revokes
+  the family as a replay and refuses: the sign-in ends then, as the Hub decides, never
+  because the CLI gave up a token that was still good.
+- **Refused.** An RFC 6749 error from the token endpoint, other than `server_error`, ends
+  the sign-in: the stored grant drops its refresh token, so no process sends it again.
+  `server_error` is the Hub saying it cannot judge now, and counts as no answer.
+
+While a renewal gets no answer, the bearer serves its held access token as long as it is
+unexpired, so a renewal due at two thirds of the token's lifetime has the remaining third
+to succeed, and tries again 5 seconds later. A process that ends mid-renewal leaves the
+grant with its refresh token, which the next renewal sends as above.
 
 Every error that a new sign-in resolves ends with ``run `veoveo-hub-sdk-cli login` ``:
-no grant, an expired or refused renewal, or a renewal whose answer did not arrive.
+no grant, an expired sign-in, a refused renewal or a removed grant. A renewal that got no
+answer says the sign-in keeps its refresh token and renews again; its bearer serves at the
+next request once the Hub answers, and a bearer whose sign-in ended serves again once the
+person signs in, since every renewal reads the stored grant first.
 `logout` revokes the refresh token at the Hub when the grant names a revocation
 endpoint and deletes the grant whether or not the Hub confirms; it says when the Hub did
 not. A later `login` replaces the grant without revoking its predecessor, whose
@@ -179,12 +197,14 @@ and to the model endpoint, carries the User-Agent `veoveo-hub-sdk-cli/<version>`
 
 `tests/sign_in.rs` runs the sign-in against a local fake authorization server that
 keeps Hub's rules: exact redirect matching, S256 verification, single-use codes, no
-scope on the code exchange or refresh, rotation, and revocation of the family when a
-spent refresh token returns. It checks the stored grant's mode and atomic replacement,
-a stray callback, a refused sign-in, renewal, two processes renewing at once, a
-process holding a spent refresh token, a lost answer, a refused renewal, an unreachable
-token endpoint, `logout`'s revocation and the binary's own `login --no-browser` and
-`logout`.
+scope on the code exchange or refresh, rotation, the same successor for a spent refresh
+token presented again within the delivery window, and revocation of the family when one
+returns after it. It checks the stored grant's mode and atomic replacement, a stray
+callback, a refused sign-in, renewal, two processes renewing at once, a process holding a
+spent refresh token, a lost answer recovered by a repeat, a repeat after the window, a
+gateway answering for a Hub that is down while the held token serves, a refused renewal,
+an unreachable token endpoint, `logout`'s revocation and the binary's own
+`login --no-browser` and `logout`.
 
 ## Ask
 

@@ -124,15 +124,16 @@ pub async fn sign_in_on(
         ("code_verifier", verifier.as_str()),
         ("resource", server.resource.as_str()),
     ];
-    let response = oauth::token_request(&http, &server.token_endpoint, &form)
-        .await
-        .map_err(|failure| match failure {
-            TokenFailure::Refused(refusal) => anyhow!(
-                "the Hub refused the sign-in's code: {}",
-                oauth::refusal_text(&refusal)
-            ),
-            other => anyhow!("the sign-in's code was not exchanged: {other}"),
-        })?;
+    let response =
+        oauth::token_request(&http, &server.token_endpoint, &form, oauth::REQUEST_TIMEOUT)
+            .await
+            .map_err(|failure| match failure {
+                TokenFailure::Refused(refusal) => anyhow!(
+                    "the Hub refused the sign-in's code: {}",
+                    oauth::refusal_text(&refusal)
+                ),
+                other => anyhow!("the sign-in's code was not exchanged: {other}"),
+            })?;
     let grant = Grant::issued(
         &access.hub,
         &access.profile,

@@ -1,13 +1,14 @@
 //! A person's sign-in against a local fake authorization server that keeps the Hub's
-//! rules: exact redirect matching, S256 PKCE, single-use codes, refresh-token rotation
-//! and revocation of the whole family when a spent refresh token comes back.
+//! rules: exact redirect matching, S256 PKCE, single-use codes, refresh-token rotation,
+//! the same successor for a spent refresh token presented again within the delivery
+//! window, and revocation of the whole family when one comes back after it.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -27,7 +28,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use url::Url;
 use veoveo_hub_sdk::{HubProfileId, client::BearerSource};
 use veoveo_hub_sdk_cli::{
-    grant::{GrantBearer, GrantStore, LOGIN},
+    grant::{GrantBearer, GrantStore, LOGIN, RENEW_AGAIN},
     hub::{HubAccess, HubAuthentication},
     sign_in::{self, Revocation, SignIn, SignedIn, SignedOut},
 };
@@ -37,8 +38,12 @@ use veoveo_types::{OAuthClientId, ScopeName};
 enum RefreshMode {
     Rotate,
     Refuse,
-    /// Rotates, then answers with a server failure, as when the answer is lost.
-    ConsumeWithoutAnswer,
+    /// Rotates, but the first so many answers, a repeat's included, are lost: a server
+    /// failure arrives instead.
+    LoseAnswers(u32),
+    /// The first so many refresh requests are answered 404 by a gateway in front of a Hub
+    /// that is down, and reach nothing.
+    GatewayNotFound(u32),
 }
 
 #[derive(Clone)]
@@ -48,6 +53,9 @@ struct Config {
     refresh_lifetime: u64,
     refresh_delay: Duration,
     refresh_mode: RefreshMode,
+    /// How long after a rotation a repeat of its spent refresh token gets the same
+    /// successor; the Hub's default is five seconds.
+    delivery_window: Duration,
     authorize_error: Option<&'static str>,
 }
 
@@ -60,6 +68,7 @@ impl Config {
             refresh_lifetime: 900,
             refresh_delay: Duration::ZERO,
             refresh_mode: RefreshMode::Rotate,
+            delivery_window: Duration::from_secs(5),
             authorize_error: None,
         }
     }
@@ -82,7 +91,11 @@ struct Ledger {
     pkce_verified: u32,
     presentations: HashMap<String, u32>,
     current_refresh: Option<String>,
-    consumed: HashSet<String>,
+    /// Each spent refresh token, with when it was spent and the successor issued for it.
+    successors: HashMap<String, (Instant, serde_json::Value)>,
+    duplicate_deliveries: u32,
+    answers_lost: u32,
+    gateway_answers: u32,
     replays: u32,
     family_revoked: bool,
     user_agents: Vec<String>,
@@ -250,19 +263,29 @@ async fn token(
     }
 }
 
-fn issue(ledger: &mut Ledger, lifetime: u64) -> Response {
+fn issue(ledger: &mut Ledger, lifetime: u64) -> serde_json::Value {
     ledger.tokens_issued += 1;
     let refresh = format!("rt-{}", ledger.tokens_issued);
     ledger.current_refresh = Some(refresh.clone());
-    Json(json!({
+    json!({
         "access_token": format!("at-{}", ledger.tokens_issued),
         "token_type": "Bearer",
         "expires_in": lifetime,
         "scope": "mcp",
         "refresh_token": refresh,
         "refresh_token_expires_in": 604_800,
-    }))
-    .into_response()
+    })
+}
+
+/// A refresh's answer, unless the configuration loses it.
+fn answer(ledger: &mut Ledger, config: &Config, body: serde_json::Value) -> Response {
+    if let RefreshMode::LoseAnswers(lost) = config.refresh_mode
+        && ledger.answers_lost < lost
+    {
+        ledger.answers_lost += 1;
+        return (StatusCode::BAD_GATEWAY, "upstream failure").into_response();
+    }
+    Json(body).into_response()
 }
 
 fn exchange_code(shared: &Shared, form: HashMap<String, String>) -> Response {
@@ -284,41 +307,60 @@ fn exchange_code(shared: &Shared, form: HashMap<String, String>) -> Response {
         return refusal("invalid_grant");
     }
     ledger.pkce_verified += 1;
-    issue(&mut ledger, shared.config.code_lifetime)
+    Json(issue(&mut ledger, shared.config.code_lifetime)).into_response()
 }
 
 async fn refresh(shared: &Shared, form: HashMap<String, String>) -> Response {
+    let config = &shared.config;
     let presented = form.get("refresh_token").cloned().unwrap_or_default();
-    {
+    let body = {
         let mut ledger = shared.ledger.lock().unwrap();
         ledger.refreshes.push(form.clone());
-        *ledger.presentations.entry(presented.clone()).or_default() += 1;
-        if ledger.consumed.contains(&presented) {
-            ledger.replays += 1;
-            ledger.family_revoked = true;
-            return refusal("invalid_grant");
-        }
-        if ledger.family_revoked
-            || ledger.current_refresh.as_ref() != Some(&presented)
-            || form.contains_key("scope")
-            || form.get("client_id").map(String::as_str) != Some("veoveo-hub-sdk-cli")
-            || form.get("resource").map(String::as_str)
-                != Some(shared.base.join("mcp/local").unwrap().as_str())
+        if let RefreshMode::GatewayNotFound(answers) = config.refresh_mode
+            && ledger.gateway_answers < answers
         {
-            return refusal("invalid_grant");
+            ledger.gateway_answers += 1;
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain")],
+                "404 page not found",
+            )
+                .into_response();
         }
-        ledger.consumed.insert(presented);
-    }
-    tokio::time::sleep(shared.config.refresh_delay).await;
+        *ledger.presentations.entry(presented.clone()).or_default() += 1;
+        if let Some((spent, successor)) = ledger.successors.get(&presented) {
+            // A spent refresh token: the same successor within the delivery window, a
+            // replay that revokes the family after it.
+            if spent.elapsed() < config.delivery_window && !ledger.family_revoked {
+                let successor = successor.clone();
+                ledger.duplicate_deliveries += 1;
+                successor
+            } else {
+                ledger.replays += 1;
+                ledger.family_revoked = true;
+                return refusal("invalid_grant");
+            }
+        } else {
+            if ledger.family_revoked
+                || ledger.current_refresh.as_ref() != Some(&presented)
+                || form.contains_key("scope")
+                || form.get("client_id").map(String::as_str) != Some("veoveo-hub-sdk-cli")
+                || form.get("resource").map(String::as_str)
+                    != Some(shared.base.join("mcp/local").unwrap().as_str())
+                || config.refresh_mode == RefreshMode::Refuse
+            {
+                return refusal("invalid_grant");
+            }
+            let successor = issue(&mut ledger, config.refresh_lifetime);
+            ledger
+                .successors
+                .insert(presented, (Instant::now(), successor.clone()));
+            successor
+        }
+    };
+    tokio::time::sleep(config.refresh_delay).await;
     let mut ledger = shared.ledger.lock().unwrap();
-    match shared.config.refresh_mode {
-        RefreshMode::Rotate => issue(&mut ledger, shared.config.refresh_lifetime),
-        RefreshMode::Refuse => refusal("invalid_grant"),
-        RefreshMode::ConsumeWithoutAnswer => {
-            let _ = issue(&mut ledger, shared.config.refresh_lifetime);
-            (StatusCode::BAD_GATEWAY, "upstream failure").into_response()
-        }
-    }
+    answer(&mut ledger, config, body)
 }
 
 async fn revoke(
@@ -608,7 +650,6 @@ async fn a_stale_access_token_rotates_once_into_a_replaced_grant() {
     let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
     assert_eq!(grant.access_token.expose(), "at-2");
     assert_eq!(grant.refresh_token.unwrap().expose(), "rt-2");
-    assert!(grant.renewal_sent_at.is_none());
     assert!(
         files(grants.directory())
             .iter()
@@ -664,10 +705,72 @@ async fn a_bearer_holding_a_spent_refresh_token_takes_the_renewed_grant() {
 }
 
 #[tokio::test]
-async fn an_unanswered_renewal_never_resends_its_refresh_token() {
+async fn a_lost_answer_is_sent_again_within_the_delivery_window_for_the_same_successor() {
     let mut config = Config::new();
     config.code_lifetime = 0;
-    config.refresh_mode = RefreshMode::ConsumeWithoutAnswer;
+    config.refresh_mode = RefreshMode::LoseAnswers(1);
+    let fake = Fake::start(config).await;
+    let scratch = Scratch::new();
+    let grants = scratch.grants();
+    login(&fake, &grants).await;
+    assert_eq!(
+        caller_token(&bearer(&fake, &grants).unwrap())
+            .await
+            .unwrap(),
+        "at-2"
+    );
+    let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
+    assert_eq!(grant.refresh_token.unwrap().expose(), "rt-2");
+    let ledger = fake.ledger();
+    assert_eq!(
+        ledger.presentations.get("rt-1"),
+        Some(&2),
+        "sent again once"
+    );
+    assert_eq!(ledger.duplicate_deliveries, 1);
+    assert_eq!(ledger.tokens_issued, 2, "one rotation");
+    assert_eq!(ledger.replays, 0);
+    assert!(!ledger.family_revoked);
+}
+
+#[tokio::test]
+async fn a_gateway_answering_for_a_hub_that_is_down_leaves_the_sign_in_whole() {
+    // An access token of 9 s is fresh for 6 s and serves for 9.
+    let mut config = Config::new();
+    config.code_lifetime = 9;
+    config.refresh_mode = RefreshMode::GatewayNotFound(4);
+    let fake = Fake::start(config).await;
+    let scratch = Scratch::new();
+    let grants = scratch.grants();
+    login(&fake, &grants).await;
+    let bearer = bearer(&fake, &grants).unwrap();
+    tokio::time::sleep(Duration::from_millis(6_100)).await;
+
+    // The renewal and its three repeats meet the gateway: the held token still serves,
+    // and the grant keeps its refresh token.
+    assert_eq!(caller_token(&bearer).await.unwrap(), "at-1");
+    assert_eq!(fake.ledger().gateway_answers, 4);
+    let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
+    assert_eq!(grant.refresh_token.unwrap().expose(), "rt-1");
+    // Until it is time to try again, the bearer sends nothing.
+    assert_eq!(caller_token(&bearer).await.unwrap(), "at-1");
+    assert_eq!(fake.ledger().refreshes.len(), 4);
+
+    // The Hub is back, and the held token has expired: the next renewal sends the same
+    // refresh token, which the Hub never received.
+    tokio::time::sleep(RENEW_AGAIN).await;
+    assert_eq!(caller_token(&bearer).await.unwrap(), "at-2");
+    let ledger = fake.ledger();
+    assert_eq!(ledger.presentations.get("rt-1"), Some(&1));
+    assert_eq!(ledger.replays, 0);
+    assert!(!ledger.family_revoked);
+}
+
+#[tokio::test]
+async fn a_renewal_with_no_answer_and_no_unexpired_token_says_it_renews_again() {
+    let mut config = Config::new();
+    config.code_lifetime = 0;
+    config.refresh_mode = RefreshMode::GatewayNotFound(u32::MAX);
     let fake = Fake::start(config).await;
     let scratch = Scratch::new();
     let grants = scratch.grants();
@@ -676,22 +779,41 @@ async fn an_unanswered_renewal_never_resends_its_refresh_token() {
         .await
         .unwrap_err();
     assert!(
-        error.contains("may be spent") && error.contains(LOGIN),
+        error.contains("HTTP 404")
+            && error.contains("keeps its refresh token")
+            && !error.contains(LOGIN),
         "{error}"
     );
     assert!(!error.contains("rt-") && !error.contains("at-"), "{error}");
-
     let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
-    assert!(grant.refresh_token.is_none());
-    assert!(grant.renewal_sent_at.is_some());
-    let error = bearer(&fake, &grants).unwrap_err().to_string();
+    assert_eq!(grant.refresh_token.unwrap().expose(), "rt-1");
+}
+
+#[tokio::test]
+async fn a_repeat_after_the_hubs_delivery_window_ends_the_sign_in_as_the_hub_decides() {
+    // The Hub spent the refresh token and its answer was lost; the window closes before
+    // the first repeat, so the Hub takes the repeat for a replay and revokes the family.
+    let mut config = Config::new();
+    config.code_lifetime = 0;
+    config.refresh_mode = RefreshMode::LoseAnswers(1);
+    config.delivery_window = Duration::from_millis(50);
+    let fake = Fake::start(config).await;
+    let scratch = Scratch::new();
+    let grants = scratch.grants();
+    login(&fake, &grants).await;
+    let error = caller_token(&bearer(&fake, &grants).unwrap())
+        .await
+        .unwrap_err();
     assert!(
-        error.contains("left no refresh token") && error.contains(LOGIN),
+        error.contains("invalid_grant") && error.contains(LOGIN),
         "{error}"
     );
+    let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
+    assert!(grant.refresh_token.is_none(), "no process sends it again");
     let ledger = fake.ledger();
-    assert_eq!(ledger.presentations.get("rt-1"), Some(&1));
-    assert_eq!(ledger.replays, 0);
+    assert_eq!(ledger.presentations.get("rt-1"), Some(&2));
+    assert_eq!(ledger.replays, 1);
+    assert!(ledger.family_revoked);
 }
 
 #[tokio::test]
@@ -711,6 +833,8 @@ async fn a_refused_renewal_names_login() {
         "{error}"
     );
     assert!(!error.contains("rt-1"), "{error}");
+    let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
+    assert!(grant.refresh_token.is_none(), "no process sends it again");
 }
 
 #[tokio::test]
@@ -728,10 +852,12 @@ async fn an_unreachable_token_endpoint_keeps_the_unsent_refresh_token() {
     let error = caller_token(&bearer(&fake, &grants).unwrap())
         .await
         .unwrap_err();
-    assert!(error.contains("cannot reach"), "{error}");
+    assert!(
+        error.contains("cannot reach") && error.contains("keeps its refresh token"),
+        "{error}"
+    );
     let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
     assert_eq!(grant.refresh_token.unwrap().expose(), "rt-1");
-    assert!(grant.renewal_sent_at.is_none());
 }
 
 #[tokio::test]

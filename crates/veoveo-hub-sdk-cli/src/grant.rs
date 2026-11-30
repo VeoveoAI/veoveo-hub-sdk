@@ -1,7 +1,9 @@
 //! A person's own grant from `login`: one file per Hub origin and profile in the user's
 //! configuration directory, readable only by its owner and replaced atomically. Its
-//! bearer renews the access token by refresh-token rotation before it expires and sends
-//! each refresh token at most once.
+//! bearer renews the access token by refresh-token rotation before it expires, and keeps
+//! the sign-in through every failure but the Hub's refusal: a renewal that gets no answer
+//! keeps its refresh token, sends it again within the Hub's delivery window, and leaves
+//! the access token serving while it lasts.
 
 use std::{
     ffi::OsString,
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use veoveo_hub_sdk::{
     HubProfileId,
+    calls::TokenErrorCode,
     client::{Bearer, BearerSource, CallError},
 };
 use veoveo_types::{OAuthClientId, ServerSlug};
@@ -34,6 +37,23 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The longest a process waits for another to release a grant's lock.
 pub const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// How long one renewal request may take. A renewal whose answer is lost is sent again,
+/// and Hub answers a refresh token presented again within its delivery window, five
+/// seconds by default, with the same successor, so the first attempt ends well inside it.
+pub const RENEWAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The pauses before each repeat of a renewal whose answer did not arrive, all within
+/// Hub's default delivery window of five seconds after the first.
+const RESENDS: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+
+/// How long a bearer whose renewal got no answer serves its held token before it tries
+/// again.
+pub const RENEW_AGAIN: Duration = Duration::from_secs(5);
 
 /// What every error that a new sign-in resolves tells the person to do.
 pub const LOGIN: &str = "run `veoveo-hub-sdk-cli login`";
@@ -80,11 +100,6 @@ pub struct Grant {
     pub refresh_token: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token_expires_at: Option<DateTime<Utc>>,
-    /// When a renewal sent the grant's last refresh token. The file holds no refresh
-    /// token while that renewal is unanswered, and keeps none when its answer never
-    /// arrived, because the token may be spent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renewal_sent_at: Option<DateTime<Utc>>,
 }
 
 impl Grant {
@@ -112,7 +127,6 @@ impl Grant {
             refresh_token_expires_at: response
                 .refresh_token_expires_in
                 .map(|seconds| after(requested_at, seconds)),
-            renewal_sent_at: None,
         }
     }
 
@@ -135,7 +149,6 @@ impl Grant {
                 .map(Secret)
                 .or_else(|| self.refresh_token.clone()),
             scope: response.scope.or_else(|| self.scope.clone()),
-            renewal_sent_at: None,
             ..self.clone()
         }
     }
@@ -146,18 +159,17 @@ impl Grant {
         now < self.access_token_issued_at + lifetime * 2 / 3
     }
 
+    /// The access token serves until it expires.
+    fn is_unexpired(&self, now: DateTime<Utc>) -> bool {
+        now < self.access_token_expires_at
+    }
+
     /// The refresh token a renewal at `now` may send, or why there is none.
     fn renewable(&self, now: DateTime<Utc>) -> Result<&Secret, String> {
         let Some(refresh) = &self.refresh_token else {
-            return Err(match self.renewal_sent_at {
-                Some(sent) => format!(
-                    "the sign-in's last renewal, sent at {}, left no refresh token to send; {LOGIN}",
-                    sent.to_rfc3339()
-                ),
-                None => format!(
-                    "the sign-in's access token has expired and the sign-in holds no refresh token; {LOGIN}"
-                ),
-            });
+            return Err(format!(
+                "the sign-in's access token has expired and the sign-in holds no refresh token; {LOGIN}"
+            ));
         };
         if let Some(expiry) = self.refresh_token_expires_at
             && expiry <= now
@@ -396,7 +408,10 @@ fn sync_directory(directory: &Path) {
 /// serves the access token until a third of its lifetime remains or the Hub stops
 /// admitting it, then renews under the grant's lock. A renewal first reads the stored
 /// grant again and takes a token another process renewed instead of sending a refresh
-/// token that process already spent.
+/// token that process already spent. A renewal that gets no answer leaves the access
+/// token serving while it is unexpired, and the bearer tries again after
+/// [`RENEW_AGAIN`]; only the Hub's refusal, an expired sign-in or a removed grant end it,
+/// and a new `login` then serves at the next request.
 #[derive(Clone)]
 pub struct GrantBearer {
     inner: Arc<Inner>,
@@ -415,6 +430,19 @@ struct State {
     grant: Grant,
     /// The Hub stopped admitting the grant's access token.
     rejected: bool,
+    /// The last renewal got no answer: when to try again, and why it failed.
+    unanswered: Option<(Instant, String)>,
+}
+
+/// Why a renewal gave no new access token.
+#[derive(Debug)]
+enum Unrenewed {
+    /// The sign-in can no longer renew: the Hub refused it, it expired, it holds no
+    /// refresh token or its grant was removed. A new `login` resolves it.
+    Ended(String),
+    /// No answer came from the Hub's token endpoint: the grant keeps its refresh token
+    /// and renews again.
+    Unanswered(String),
 }
 
 impl fmt::Debug for GrantBearer {
@@ -451,6 +479,7 @@ impl GrantBearer {
                 state: Mutex::new(State {
                     grant,
                     rejected: false,
+                    unanswered: None,
                 }),
                 renewing: tokio::sync::Mutex::new(()),
             }),
@@ -460,6 +489,13 @@ impl GrantBearer {
     fn fresh(&self) -> Option<Bearer> {
         let state = self.state();
         (!state.rejected && state.grant.is_fresh(Utc::now()))
+            .then(|| Bearer::new(state.grant.access_token.expose()))
+    }
+
+    /// The held access token while the Hub admits it and it is unexpired.
+    fn held(&self) -> Option<Bearer> {
+        let state = self.state();
+        (!state.rejected && state.grant.is_unexpired(Utc::now()))
             .then(|| Bearer::new(state.grant.access_token.expose()))
     }
 
@@ -479,33 +515,52 @@ impl GrantBearer {
         if let Some(bearer) = self.fresh() {
             return Ok(bearer);
         }
-        self.renew().await.map_err(CallError::Transport)
+        // A renewal lately got no answer: the held token serves until it is time to try
+        // again.
+        let waiting = self
+            .state()
+            .unanswered
+            .as_ref()
+            .filter(|(again, _)| Instant::now() < *again)
+            .map(|(_, reason)| reason.clone());
+        if let Some(reason) = waiting {
+            return self.held().ok_or(CallError::Transport(reason));
+        }
+        match self.renew().await {
+            Ok(bearer) => Ok(bearer),
+            Err(Unrenewed::Ended(reason)) => Err(CallError::Transport(reason)),
+            Err(Unrenewed::Unanswered(reason)) => {
+                self.state().unanswered = Some((Instant::now() + RENEW_AGAIN, reason.clone()));
+                self.held().ok_or(CallError::Transport(reason))
+            }
+        }
     }
 
-    async fn renew(&self) -> Result<Bearer, String> {
+    async fn renew(&self) -> Result<Bearer, Unrenewed> {
         let inner = &self.inner;
         let _lock = inner
             .grants
             .lock(&inner.hub, &inner.profile)
             .await
-            .map_err(|error| format!("{error:#}"))?;
+            .map_err(|error| Unrenewed::Unanswered(format!("{error:#}")))?;
         let stored = inner
             .grants
             .load(&inner.hub, &inner.profile)
-            .map_err(|error| format!("{error:#}"))?
+            .map_err(|error| Unrenewed::Unanswered(format!("{error:#}")))?
             .ok_or_else(|| {
-                format!(
+                Unrenewed::Ended(format!(
                     "the sign-in to {} for profile {} was removed; {LOGIN}",
                     inner.hub.origin().ascii_serialization(),
                     inner.profile
-                )
+                ))
             })?;
         let (held, rejected) = {
             let state = self.state();
             (state.grant.access_token.clone(), state.rejected)
         };
         let grant = if stored.is_fresh(Utc::now()) && !(rejected && stored.access_token == held) {
-            // Another process renewed the grant, spending the refresh token this one held.
+            // Another process renewed the grant, spending the refresh token this one held,
+            // or the person signed in again.
             stored
         } else {
             renew(&inner.http, &inner.grants, stored).await?
@@ -514,6 +569,7 @@ impl GrantBearer {
         *self.state() = State {
             grant,
             rejected: false,
+            unanswered: None,
         };
         Ok(bearer)
     }
@@ -523,48 +579,78 @@ impl GrantBearer {
     }
 }
 
-/// One refresh-token rotation of `grant`, under its lock. The stored grant gives up its
-/// refresh token before the token is sent, so a process that ends before the answer is
-/// stored leaves a grant that cannot send it again. A request that never connected
-/// restores it; any other failure leaves it spent.
-async fn renew(http: &reqwest::Client, grants: &GrantStore, grant: Grant) -> Result<Grant, String> {
-    let requested_at = Utc::now();
-    let refresh = grant.renewable(requested_at)?.clone();
-    let mut sending = grant.clone();
-    sending.refresh_token = None;
-    sending.renewal_sent_at = Some(requested_at);
-    grants
-        .replace(&sending)
-        .map_err(|error| format!("cannot record the renewal before sending it: {error:#}"))?;
+/// One refresh-token rotation of `grant`, under its lock. The stored grant keeps its
+/// refresh token until a successor replaces it or the Hub refuses it. A request whose
+/// answer did not arrive is sent again with the same refresh token within the Hub's
+/// delivery window, in which the Hub answers a spent refresh token with the same
+/// successor. A request the token endpoint never received leaves nothing to recover. An
+/// answer still missing after the repeats leaves the refresh token in the grant: the next
+/// renewal sends it, and if the Hub had spent it, that ends the sign-in as a replay, as
+/// the Hub decides.
+async fn renew(
+    http: &reqwest::Client,
+    grants: &GrantStore,
+    grant: Grant,
+) -> Result<Grant, Unrenewed> {
+    let refresh = grant
+        .renewable(Utc::now())
+        .map_err(Unrenewed::Ended)?
+        .clone();
     let form = [
         ("grant_type", "refresh_token"),
         ("client_id", grant.client_id.as_str()),
         ("refresh_token", refresh.expose()),
         ("resource", grant.resource.as_str()),
     ];
-    match oauth::token_request(http, &grant.token_endpoint, &form).await {
-        Ok(response) => {
-            let renewed = grant.renewed(response, requested_at);
-            grants.replace(&renewed).map_err(|error| {
-                format!("the Hub renewed the sign-in, but storing it failed: {error:#}; {LOGIN}")
-            })?;
-            Ok(renewed)
+    let mut resends = RESENDS.iter();
+    loop {
+        let requested_at = Utc::now();
+        match oauth::token_request(http, &grant.token_endpoint, &form, RENEWAL_TIMEOUT).await {
+            Ok(response) => {
+                let renewed = grant.renewed(response, requested_at);
+                grants.replace(&renewed).map_err(|error| {
+                    Unrenewed::Ended(format!(
+                        "the Hub renewed the sign-in, but storing it failed: {error:#}; {LOGIN}"
+                    ))
+                })?;
+                return Ok(renewed);
+            }
+            Err(TokenFailure::Refused(refusal)) if refusal.error == TokenErrorCode::ServerError => {
+                return Err(Unrenewed::Unanswered(format!(
+                    "the Hub cannot renew the sign-in now: {}",
+                    oauth::refusal_text(&refusal)
+                )));
+            }
+            Err(TokenFailure::Refused(refusal)) => {
+                // The Hub takes this refresh token no more, so no process sends it again.
+                let ended = Grant {
+                    refresh_token: None,
+                    refresh_token_expires_at: None,
+                    ..grant.clone()
+                };
+                let stored = match grants.replace(&ended) {
+                    Ok(_) => String::new(),
+                    Err(error) => format!(" (removing its refresh token failed: {error:#})"),
+                };
+                return Err(Unrenewed::Ended(format!(
+                    "the Hub refused to renew the sign-in: {}{stored}; {LOGIN}",
+                    oauth::refusal_text(&refusal)
+                )));
+            }
+            Err(TokenFailure::Unsent(reason)) => {
+                return Err(Unrenewed::Unanswered(format!(
+                    "cannot reach the Hub's token endpoint to renew the sign-in ({reason}); the sign-in keeps its refresh token and renews again"
+                )));
+            }
+            Err(TokenFailure::Unconfirmed(reason)) => match resends.next() {
+                Some(pause) => tokio::time::sleep(*pause).await,
+                None => {
+                    return Err(Unrenewed::Unanswered(format!(
+                        "the renewal's answer did not arrive ({reason}); the sign-in keeps its refresh token and renews again"
+                    )));
+                }
+            },
         }
-        Err(TokenFailure::Unsent(reason)) => {
-            grants.replace(&grant).map_err(|error| {
-                format!("cannot restore the unsent refresh token: {error:#}; {LOGIN}")
-            })?;
-            Err(format!(
-                "cannot reach the Hub's token endpoint to renew the sign-in: {reason}"
-            ))
-        }
-        Err(TokenFailure::Refused(refusal)) => Err(format!(
-            "the Hub refused to renew the sign-in: {}; {LOGIN}",
-            oauth::refusal_text(&refusal)
-        )),
-        Err(TokenFailure::Unconfirmed(reason)) => Err(format!(
-            "the renewal's answer did not arrive ({reason}), so its refresh token may be spent and is not sent again; {LOGIN}"
-        )),
     }
 }
 
@@ -605,7 +691,6 @@ mod tests {
             access_token_expires_at: issued + TimeDelta::seconds(lifetime),
             refresh_token: Some(Secret("refresh".into())),
             refresh_token_expires_at: Some(issued + TimeDelta::days(7)),
-            renewal_sent_at: None,
         }
     }
 
@@ -618,13 +703,15 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_whose_refresh_token_was_sent_cannot_renew() {
+    fn an_expired_grant_without_a_refresh_token_cannot_renew() {
         let issued = Utc::now() - TimeDelta::hours(1);
-        let mut sent = grant(issued, 900);
-        sent.refresh_token = None;
-        sent.renewal_sent_at = Some(issued);
-        let reason = sent.usable(Utc::now()).unwrap_err();
-        assert!(reason.contains("left no refresh token") && reason.ends_with(LOGIN));
+        let mut ended = grant(issued, 900);
+        ended.refresh_token = None;
+        let reason = ended.usable(Utc::now()).unwrap_err();
+        assert!(reason.contains("holds no refresh token") && reason.ends_with(LOGIN));
+        // Unexpired, its access token still serves.
+        ended.access_token_expires_at = Utc::now() + TimeDelta::minutes(5);
+        assert!(ended.is_unexpired(Utc::now()));
     }
 
     #[test]

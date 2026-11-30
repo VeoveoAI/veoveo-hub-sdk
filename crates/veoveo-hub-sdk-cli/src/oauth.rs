@@ -214,11 +214,12 @@ pub(crate) fn printable(text: &str) -> String {
         .collect()
 }
 
-/// One form POST to a token endpoint.
+/// One form POST to a token endpoint that may take `timeout`.
 pub(crate) async fn token_request(
     http: &reqwest::Client,
     endpoint: &Url,
     form: &[(&str, &str)],
+    timeout: Duration,
 ) -> Result<TokenResponse, TokenFailure> {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form)
@@ -227,7 +228,7 @@ pub(crate) async fn token_request(
         .post(endpoint.clone())
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(ACCEPT, "application/json")
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(timeout)
         .body(body)
         .send()
         .await

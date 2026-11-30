@@ -44,9 +44,10 @@ use super::{
     TEST_HOST, TEST_PROTOCOL_VERSION, access_token_trust, authority, principal, signing_key,
 };
 use crate::{
-    ActingServer, DelegatedCaller, ExchangeGrant, ExchangedIdentity, ExchangedTokenVerifier,
-    ForwardedRequest, HubInternalTokenIssuer, HubInternalTokenVerifier, HubProfileId,
-    HubRequestContext, OAuthClientId as ClientId, OpaqueTaskId, TokenIssuer,
+    ActingServer, DelegatedCaller, DelegationContext, ExchangeGrant, ExchangedIdentity,
+    ExchangedTokenVerifier, ForwardedRequest, HubInternalTokenIssuer, HubInternalTokenVerifier,
+    HubProfileId, HubRequestContext, MAX_DELEGATION_DEPTH, OAuthClientId as ClientId, OpaqueTaskId,
+    TokenIssuer,
     calls::{
         ACCESS_TOKEN_TOKEN_TYPE, TASK_TOKEN_TYPE, TOKEN_EXCHANGE_GRANT_TYPE, TokenErrorCode,
         TokenErrorResponse, TokenExchangeResponse,
@@ -66,6 +67,8 @@ use crate::{
 pub const MESH_PROFILE: &str = "operations";
 /// The longest an exchanged token lives for a Task subject.
 const TASK_DELEGATION: TimeDelta = TimeDelta::minutes(5);
+/// The longest a child Task acts for its caller, as the Hub records it.
+const CHILD_DELEGATION: TimeDelta = TimeDelta::days(7);
 
 struct Registered {
     declaration: AuthorizationDeclaration,
@@ -76,12 +79,14 @@ struct Registered {
     router: Option<(Router, String)>,
 }
 
-/// A Task a server created for a caller through the mesh.
+/// A Task a server created for a caller through the mesh. A child Task, one another
+/// server's call created, holds that call's servers in its caller's delegation context
+/// and names the Task its call came from, which cancelling cascades from.
 #[derive(Clone)]
 struct Route {
     server: ServerSlug,
     caller: DelegatedCaller,
-    delegates: bool,
+    parent: Option<String>,
 }
 
 struct Shared {
@@ -375,7 +380,23 @@ impl RunningMesh {
             body,
         )
         .await;
-        json_body(response).await
+        let answer = json_body(response).await;
+        cancel_children(&self.shared, task, 0).await;
+        answer
+    }
+
+    /// The Tasks other servers created from calls `task` made, as the Hub links them.
+    pub fn children(&self, task: &str) -> Vec<String> {
+        let mut children = self
+            .shared
+            .routes
+            .lock()
+            .iter()
+            .filter(|(_, route)| route.parent.as_deref() == Some(task))
+            .map(|(child, _)| child.clone())
+            .collect::<Vec<_>>();
+        children.sort();
+        children
     }
 
     async fn call_with(
@@ -408,7 +429,7 @@ impl RunningMesh {
                 Route {
                     server,
                     caller,
-                    delegates: true,
+                    parent: None,
                 },
             );
         }
@@ -583,10 +604,11 @@ async fn live_route(shared: &Shared, server: &ServerSlug, task: &str) -> Option<
     if &route.server != server {
         return None;
     }
+    // The person asks for their own Task; a child's chain of servers is not a request's.
     let current = forward(
         shared,
         server,
-        &route.caller,
+        &person(&route.caller),
         None,
         "tasks/get",
         None,
@@ -747,12 +769,6 @@ async fn token(State(shared): State<Arc<Shared>>, Form(form): Form<ExchangeForm>
                     "the Task has ended or is not this server's",
                 );
             };
-            if !route.delegates {
-                return refused(
-                    TokenErrorCode::InvalidGrant,
-                    "a delegated child Task acquires no delegation",
-                );
-            }
             (route.caller, Some(task), Utc::now() + TASK_DELEGATION)
         }
         _ => {
@@ -871,6 +887,7 @@ async fn mcp(
         return (StatusCode::BAD_REQUEST, "not one JSON-RPC message").into_response();
     };
     let method = message["method"].as_str().unwrap_or_default().to_owned();
+    let message_task = message["params"]["taskId"].as_str().map(str::to_owned);
     let provider_of_permissions = identity
         .permissions
         .iter()
@@ -949,6 +966,11 @@ async fn mcp(
         message,
     )
     .await;
+    if method == "tasks/cancel"
+        && let Some(task) = message_task.as_deref()
+    {
+        cancel_children(&shared, task, 0).await;
+    }
     if method != "tools/call" {
         return response;
     }
@@ -969,12 +991,77 @@ async fn mcp(
             task.to_owned(),
             Route {
                 server: provider,
-                caller: identity.caller.clone(),
-                delegates: false,
+                caller: child_caller(&identity),
+                parent: identity
+                    .delegating_task()
+                    .map(|task| task.task.as_str().to_owned()),
             },
         );
     }
     Response::from_parts(parts, Body::from(bytes))
+}
+
+/// The caller a child Task acts for: the call's caller, with the call's servers and no
+/// Task in its delegation context, so the child's own Task constrains its chain.
+fn child_caller(identity: &ExchangedIdentity) -> DelegatedCaller {
+    let mut caller = identity.caller.clone();
+    let mut actors = caller
+        .delegation_context
+        .as_ref()
+        .map(|context| context.actors.clone())
+        .unwrap_or_default();
+    actors.push(identity.acting_server.clone());
+    caller.delegation_context = Some(DelegationContext {
+        actors,
+        task: None,
+        expires_at: Utc::now() + CHILD_DELEGATION,
+    });
+    caller
+}
+
+/// The caller without its chain of servers: the person, as their own requests carry them.
+fn person(caller: &DelegatedCaller) -> DelegatedCaller {
+    let mut person = caller.clone();
+    person.delegation_context = None;
+    person
+}
+
+/// Cancels, as their person, the live Tasks that calls from `task` created, and theirs,
+/// at most as deep as a chain of servers goes.
+fn cancel_children<'a>(
+    shared: &'a Shared,
+    task: &'a str,
+    depth: usize,
+) -> futures::future::BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if depth >= MAX_DELEGATION_DEPTH {
+            return;
+        }
+        let children = shared
+            .routes
+            .lock()
+            .iter()
+            .filter(|(_, route)| route.parent.as_deref() == Some(task))
+            .map(|(child, route)| (child.clone(), route.clone()))
+            .collect::<Vec<_>>();
+        for (child, route) in children {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tasks/cancel",
+                "params": {"taskId": child, "_meta": meta(true)}
+            });
+            let _ = forward(
+                shared,
+                &route.server,
+                &person(&route.caller),
+                None,
+                "tasks/cancel",
+                None,
+                body,
+            )
+            .await;
+            cancel_children(shared, &child, depth + 1).await;
+        }
+    })
 }
 
 /// The exchanged token a request carries for `profile`, as the Hub admits it: issued by

@@ -411,6 +411,146 @@ async fn a_task_calls_for_its_caller_while_it_runs() {
     );
 }
 
+/// A child Task, a Ledger Task that Relay's call from another Ledger Task started, acts
+/// for the same caller: its chain keeps both servers before it, its own Task is its
+/// constraint, it keeps acting after the Task that called it ends, and cancelling a
+/// Task cancels the children its calls created.
+#[tokio::test]
+async fn a_child_task_acts_for_the_caller_until_it_ends_or_its_parent_is_cancelled() {
+    let mut mesh = bind().await;
+    let relay_calls = mesh.register(relay::authorization().unwrap());
+    mesh.serve(
+        testing::for_domain::<RelayDomain>()
+            .calls(relay_calls)
+            .handler(relay::hosted)
+            .build(),
+    );
+    let mut declaration = ledger::authorization().unwrap();
+    declaration.uses.push(permission("relay.calls.make"));
+    let ledger_calls = mesh.register(declaration);
+    let tasks = LedgerTasks::new(Duration::from_secs(1));
+    mesh.serve(
+        testing::for_domain::<LedgerDomain>()
+            .handler(move || ledger::hosted(tasks.clone()))
+            .build(),
+    );
+    let mesh = std::sync::Arc::new(
+        mesh.granting([
+            permission("relay.calls.make"),
+            permission("ledger.entries.read"),
+        ])
+        .start(),
+    );
+    let profile = veoveo_hub_sdk::HubProfileId::parse(MESH_PROFILE).unwrap();
+    let as_task = |task: &str| ledger_calls.for_task_id(TaskId::parse(task).unwrap(), &profile);
+    let start = |hold_ms: u64| {
+        let mesh = mesh.clone();
+        async move {
+            let started = mesh
+                .start_task("ledger", "tally", json!({"entries": 1, "hold_ms": hold_ms}))
+                .await;
+            started["result"]["taskId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no Task started: {started}"))
+                .to_owned()
+        }
+    };
+    // The parent calls Relay, whose call starts a Ledger Task that runs longer.
+    let call_relay_tally = |parent: &str, hold_ms: u64| {
+        let client = as_task(parent);
+        tokio::spawn(async move {
+            client
+                .call_tool(
+                    "relay__relay_tally".parse().unwrap(),
+                    json!({"entries": 2, "hold_ms": hold_ms})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .timeout(Duration::from_secs(20))
+                .await
+        })
+    };
+    let child_of = |parent: String| {
+        let mesh = mesh.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let [child] = mesh.children(&parent).as_slice() {
+                        return child.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the parent's call started a child Task")
+        }
+    };
+
+    let parent = start(1_000).await;
+    let relayed = call_relay_tally(&parent, 6_000);
+    let child = child_of(parent.clone()).await;
+
+    // The child acts for the caller, with Ledger and Relay before it and its own Task
+    // as its chain's constraint.
+    let seen: Inspection = as_task(&child).call(RelayWhoami {}).await.unwrap();
+    assert_eq!(seen.caller, testing::principal().id.to_string());
+    assert_eq!(seen.acting_server.as_deref(), Some("ledger"));
+    assert_eq!(seen.acting_task.as_deref(), Some(child.as_str()));
+    assert_eq!(seen.prior_servers, ["ledger", "relay"]);
+    assert_eq!(
+        seen.originating_task,
+        Some(("ledger".to_owned(), child.clone()))
+    );
+
+    // Once the parent ends, the parent no longer acts, and the child still does.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while mesh.task("ledger", &parent).await["result"]["status"] != "completed" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = as_task(&parent).call(RelayWhoami {}).await;
+    assert!(
+        matches!(
+            ended,
+            Err(CallError::Refused {
+                error: TokenErrorCode::InvalidGrant,
+                ..
+            })
+        ),
+        "{ended:?}"
+    );
+    let still: Inspection = as_task(&child).call(RelayWhoami {}).await.unwrap();
+    assert_eq!(still.acting_task.as_deref(), Some(child.as_str()));
+    let tallied = relayed.await.unwrap().unwrap();
+    assert_ne!(tallied.is_error, Some(true), "{tallied:?}");
+
+    // Cancelling a parent cancels its child, which then no longer acts.
+    let parent = start(8_000).await;
+    let relayed = call_relay_tally(&parent, 8_000);
+    let child = child_of(parent.clone()).await;
+    as_task(&child).call(RelayWhoami {}).await.unwrap();
+    mesh.cancel_task("ledger", &parent).await;
+    assert_eq!(
+        mesh.task("ledger", &child).await["result"]["status"],
+        "cancelled"
+    );
+    let cancelled = as_task(&child).call(RelayWhoami {}).await;
+    assert!(
+        matches!(
+            cancelled,
+            Err(CallError::Refused {
+                error: TokenErrorCode::InvalidGrant,
+                ..
+            })
+        ),
+        "{cancelled:?}"
+    );
+    relayed.abort();
+}
+
 /// Relay opens a Ledger entry and follows it: the typed updates show it open, then
 /// closed, a wait for the closed state resolves at once, and a plain read agrees.
 #[tokio::test]
@@ -437,6 +577,8 @@ async fn relay_follows_a_ledger_entry_until_it_closes() {
     assert_eq!(followed.waited.state, EntryState::Closed);
     assert_eq!(followed.waited.entry.as_str(), "batch-1");
     assert_eq!(followed.read, followed.waited);
+    // Read by its address through Ledger's bearer, the entry is the same.
+    assert_eq!(followed.by_address, followed.read);
 }
 
 /// A read carries only the permissions the caller holds: without the read permission

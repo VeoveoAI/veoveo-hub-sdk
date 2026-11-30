@@ -43,6 +43,12 @@ its registration while its process holds a live kernel instance on the login the
 registration grants. The Hub never uses an MCP request, an authentication failure,
 or a method rejection as a health signal.
 
+URL parsing uses the unmodified `url` 2.5.9 release, shared with the pinned
+core dependency. Its WHATWG-conforming `blob:` origin handling is nonrecursive
+and includes the fix for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html).
+The SDK's existing HTTP/HTTPS and allowed-origin admission remains in force;
+a parser upgrade confers no routing or caller authority.
+
 ## Domain Contract Ownership
 
 A server's library owns its public models and addresses and exposes them through an
@@ -665,10 +671,13 @@ typed permission name, for example `.uses(ArtifactPermission::ArtifactsRead.name
 A request binding can continue another server's delegated request. The signed
 RFC 8693 actor chain retains each prior registered server, with at most eight server
 actors, and preserves the original caller, authority and request context. Its
-inherited deadline cannot be renewed by further forwarding or exchange. An
-originating native Task remains a live constraint owned by its original server,
-independently of the immediate actor; a delegated child Task acquires no delegation.
-Each hop still uses its own authenticated registration, declared uses and the
+inherited deadline cannot be renewed by further forwarding or exchange. A chain has at
+most one Task constraint, a native Task whose route must still run. A Task the caller's
+own call created constrains every request continued from it, independently of the
+immediate actor. A child Task, one that another server's call created, acts for the same
+caller: its chain keeps the servers before it and its own Task becomes the constraint,
+so it keeps acting after the Task that called it ends, until it ends itself, and
+cancelling a Task through the Hub cancels the child Tasks its calls created. Each hop still uses its own authenticated registration, declared uses and the
 caller's current provider permissions. The exact signed representation and checks
 are in [calls between servers](src/registration/DESIGN.md#calls-between-servers).
 
@@ -769,7 +778,10 @@ included. `read_resource` reads an address, and `tools`, `resources`,
 `client::catalog`, which follows at most 1,024 pages and 16,384 items within 30 seconds
 and reports the discovery failures the Hub attached to any page. These profile-wide
 requests carry the caller's own bearer, which a server's calls for its caller do not
-have. `hosting::testing::TestMesh` runs several hosted servers in process
+have. `read_resource_from(provider, uri)` reads one provider's resource by its address
+with that provider's bearer instead, so a server's calls for its caller, a Task's
+included, read a resource without its provider's `contract` feature, under the same
+declared uses as its tool calls. `hosting::testing::TestMesh` runs several hosted servers in process
 behind a loopback token endpoint and profile, with the Hub's exchange and
 narrowing, so a server tests its calls to another without a Hub. Routes added with
 `TestMesh::hub_route` stand for the Hub's own: they admit only a token the mesh
@@ -881,9 +893,11 @@ Task gets, so the caller follows and cancels it with `tasks/*` and the server's 
 runs it like any other. A call starts at most one; a second start fails. The routes
 declare `RoutesBuilder::starts_tasks()`, which declares the Tasks extension, and the
 server serves `tasks/*` through its `DurableTasks` support. The Task's `ctx.client()`
-calls other servers for the caller only when the server declares uses and the call came
-from the caller directly: a Task another server's call created gets no delegation, as a
-delegated child Task acquires none. A handler starts the Task as its last step, since a
+calls other servers for the caller when the server declares uses: a Task the caller's own
+call created acts for that caller, and a child Task, one another server's call created,
+acts for the same caller with that call's chain of servers, as
+[calls between servers](src/registration/DESIGN.md#calls-between-servers) describes. A
+handler starts the Task as its last step, since a
 call that fails after starting it names it in no result.
 
 `hosting::operations::operation_callbacks` serves the callback route on a server's
@@ -1142,8 +1156,8 @@ one's search themselves.
       with each record's outcome, and fails with `knowledge_index`, naming each record
       and why, when a record could not be embedded or written.
     - A write another server made for the caller embeds in the call, before it returns,
-      with the request's client, continuing its chain of servers, since a Task another
-      server's call created gets no delegation; no Task is started.
+      with the request's client, continuing its chain of servers, so the write's
+      answer holds each record's outcome; no Task is started.
       `index_written` returns each record's outcome for the write's answer.
 
     Both paths run `index(domain, client, source, keys)`: it gets each record's content,

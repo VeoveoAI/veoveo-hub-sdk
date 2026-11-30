@@ -92,8 +92,9 @@ pub fn task_owner(identity: &HubInternalIdentity) -> Result<TaskOwner, ErrorData
 /// A call starts at most one such Task, from a tool handler of routes that declare
 /// [`starts_tasks`](crate::hosting::RoutesBuilder::starts_tasks). The Hub records it as
 /// the caller's Task, which the caller follows and cancels like any other; the Task calls
-/// other servers for the caller through `ctx.client()` when the server declares uses and
-/// the call came from the caller directly, not from another server. A handler starts it
+/// other servers for the caller through `ctx.client()` when the server declares uses,
+/// whether the caller called directly or another server called for them, whose chain of
+/// servers it then continues. A handler starts it
 /// as its last step: a call that fails after starting it names it nowhere.
 pub async fn start_call_task(
     runtime: &TaskRuntime,

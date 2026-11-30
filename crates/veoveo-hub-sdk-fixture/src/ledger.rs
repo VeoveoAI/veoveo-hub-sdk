@@ -243,7 +243,10 @@ impl LedgerTasks {
     }
 
     fn settle(&self, task: &str, payload: TaskPayload) {
-        if let Some(stored) = self.tasks.lock().get_mut(task) {
+        // A Task that ended stays ended: a cancelled Task's timer does not complete it.
+        if let Some(stored) = self.tasks.lock().get_mut(task)
+            && matches!(stored.payload, TaskPayload::Working)
+        {
             stored.task.last_updated_at = now();
             stored.payload = payload;
         }
@@ -295,7 +298,7 @@ impl TaskSupport for LedgerTasks {
             inspection: inspection(&identity),
         })?;
         let tasks = self.clone();
-        let delay = self.delay;
+        let delay = tally.hold_ms.map_or(self.delay, Duration::from_millis);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let result = match serde_json::to_value(result) {

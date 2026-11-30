@@ -428,6 +428,25 @@ impl HubClient {
         Ok(result)
     }
 
+    /// Reads `provider`'s resource by its address with the bearer of calls to that
+    /// provider, so a server's calls for its caller, a Task's included, read a resource
+    /// without the provider's `contract` feature, under the same declared uses as its
+    /// tool calls.
+    pub async fn read_resource_from(
+        &self,
+        provider: &ServerSlug,
+        uri: &ResourceUri,
+    ) -> Result<ReadResourceResult, CallError> {
+        let params = ReadResourceRequestParams::new(uri.as_str());
+        let (_, result) = self
+            .request(&Route::Provider(provider.clone()), |connection| {
+                let params = params.clone();
+                async move { connection.service.read_resource(params).await }
+            })
+            .await?;
+        Ok(result)
+    }
+
     /// Every tool the caller sees, across every page, with the caller's bearer.
     pub async fn tools(&self) -> Result<CatalogListing<Tool>, CallError> {
         self.list(catalog::tools).await

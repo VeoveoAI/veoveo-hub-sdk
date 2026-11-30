@@ -539,13 +539,16 @@ by. A server verifies the token and rejects it when:
 
 Nested requests additionally carry `delegation_context` in the signed invocation:
 `actors`, an ordered list of earlier registered servers and their OAuth client IDs;
-optional `task`, the originating Task's `server` and `task`; and `expires_at`, the
-inherited request deadline. The list must be nonempty, must exactly match the earlier
-RFC 8693 `act` chain, and together with the immediate server may contain at most
-**eight registered server actors**, excluding the Hub. A nested token cannot outlive
-that deadline. An originating Task belongs to the first actor. A nested request cannot
-also claim its immediate actor's own Task, because a Task created by a delegated call
-acquires no further delegation. Unknown attribution fields and inconsistent histories
+optional `task`, the Task that constrains the chain, by its `server`, `deployment` and
+`task`; and `expires_at`, the inherited deadline. The list must be nonempty, must
+exactly match the earlier RFC 8693 `act` chain, and together with the immediate server
+may contain at most **eight registered server actors**, excluding the Hub. A nested
+token cannot outlive that deadline. A chain has at most one Task constraint, and it
+belongs to one of the context's actors: the first actor's Task when the chain continues
+a Task the caller's own call created, or a child Task's own once a server continues the
+child's request. A token whose context names a Task therefore cannot also name its
+immediate actor's own Task; one whose context names none can, which is how a child Task
+acts ([the Task subject](#calls-between-servers) below). Unknown attribution fields and inconsistent histories
 are refused. These constraints are validated when issuing and verifying both exchanged
 and forwarded tokens.
 
@@ -579,9 +582,10 @@ When a second server calls onward, the new immediate server is the outer registe
 actor and earlier actors stay nested inside it. The original caller's `sub`, OAuth
 client, actor, invocation authority and signed request context remain unchanged.
 `HubInternalIdentity::delegating_task` and `ExchangedIdentity::delegating_task` expose
-the originating Task constraint independently of the new immediate actor; it is not
-misreported as that actor's own Task. The Hub rechecks the originating Task's native
-route and session revocation on each further exchange and exchanged-token admission.
+the chain's Task constraint independently of the new immediate actor: the context's
+Task, or else the immediate actor's own; it is not misreported as that actor's own Task.
+The Hub rechecks that Task's native route and session revocation on each further
+exchange and exchanged-token admission.
 
 A rejected request receives HTTP 401 with `WWW-Authenticate: Bearer`, adding
 `error="invalid_token"` when a token was sent. An ordinary request's token lives at
@@ -651,9 +655,13 @@ can continue a delegated request within the bounded actor chain and inherited
 deadline. At each hop it authenticates with its own registration and requests its own
 declared `uses`; the Hub narrows them to the original caller's currently authorized
 provider permissions under the retained signed authority. An exchanged token itself
-is not a server-addressed subject. A Task is a subject while it runs, if the call that
-created it came directly through the Hub; a delegated child Task acquires no further
-delegation. The
+is not a server-addressed subject. A Task is a subject while it runs. A Task the
+caller's own call created acts for that caller. A child Task, one that another server's
+call created, acts for the same caller: the Hub keeps that call's servers as the child's
+delegation context, with no Task in it, so the child's own Task constrains its chain. Its
+actors count toward the eight; its delegation lasts while the child runs, at most seven
+days after the Hub recorded it, and does not end with the Task that called it.
+Cancelling a Task through the Hub cancels the child Tasks its calls created. The
 Hub records each such Task when the call that created it returns, so a Task that
 calls another server at once may reach the Hub first; the SDK repeats a Task's
 exchange that the Hub refuses as an invalid grant for up to two seconds.
@@ -674,7 +682,7 @@ document with `issued_token_type` `urn:ietf:params:oauth:token-type:access_token
 | A malformed request or a missing subject | `invalid_request` |
 | No registration, or an assertion that does not verify or is replayed | `invalid_client` |
 | A registration without the token exchange grant | `unauthorized_client` |
-| A subject that is another server's, expired, beyond the actor bound, constrained by an ended Task or revoked originating session, or a delegated child Task | `invalid_grant` |
+| A subject that is another server's, expired, beyond the actor bound, or constrained by an ended Task or revoked originating session | `invalid_grant` |
 | A `resource` that is not the subject's profile, or a permission no registered server provides, named in `error_description` | `invalid_target` |
 | A requested permission the server did not declare in `uses` | `invalid_authorization_details` |
 

@@ -127,6 +127,9 @@ impl ToolCall for ReadSeal {
 #[serde(deny_unknown_fields)]
 pub struct Tally {
     pub entries: u32,
+    /// How long the Task runs before it completes, when not Ledger's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -288,13 +291,15 @@ pub struct ReadEntry {
 }
 
 /// What Relay saw of an entry it followed: each state it observed until the entry
-/// closed, the content a wait for the closed state resolved with, and a plain read.
+/// closed, the content a wait for the closed state resolved with, a plain read, and the
+/// same entry read by its address without Ledger's contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FollowedEntry {
     pub states: Vec<EntryState>,
     pub waited: Entry,
     pub read: Entry,
+    pub by_address: Entry,
 }
 
 impl veoveo_hub_sdk::definition::SingleOutput for Inspection {}

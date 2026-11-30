@@ -94,6 +94,8 @@ fn relayed<T>(outcome: Result<T, CallError>) -> Result<T, veoveo_hub_sdk::hostin
 #[derive(Debug, serde::Serialize, Deserialize, JsonSchema)]
 struct TallyRequest {
     entries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_ms: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, Deserialize, JsonSchema)]
@@ -147,6 +149,7 @@ impl RelayDomain {
             let handle = client
                 .start(Tally {
                     entries: request.entries,
+                    hold_ms: request.hold_ms,
                 })
                 .await?;
             handle.await
@@ -205,11 +208,31 @@ impl RelayDomain {
                 .until(|content| content.state == EntryState::Closed)
                 .timeout(FOLLOW_TIMEOUT)
                 .await?;
-            let read = client.read(ReadEntry { entry }).await?;
+            let read = client
+                .read(ReadEntry {
+                    entry: entry.clone(),
+                })
+                .await?;
+            let uri = veoveo_hub_sdk::calls::ResourceRead::uri(&ReadEntry { entry })?;
+            let served = client
+                .read_resource_from(&ServerSlug::parse("ledger").expect("Ledger's slug"), &uri)
+                .await?;
+            let by_address = match served.contents.first() {
+                Some(rmcp::model::ResourceContents::TextResourceContents { text, .. }) => {
+                    serde_json::from_str(text)?
+                }
+                _ => {
+                    return Err(CallError::Content {
+                        uri: uri.to_string(),
+                        reason: "no text content".to_owned(),
+                    });
+                }
+            };
             Ok::<_, CallError>(FollowedEntry {
                 states,
                 waited,
                 read,
+                by_address,
             })
         }
         .await;

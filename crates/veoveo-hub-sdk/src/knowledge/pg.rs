@@ -570,8 +570,8 @@ impl<D: DomainServer, E: Embedder + 'static> PgKnowledge<D, E> {
     /// `source` it wrote; the server makes this one call and chooses nothing. When the
     /// caller called directly, it starts an index Task in `runtime` for the caller with
     /// [`start_call_task`], which the write's result names. When another server called for
-    /// the caller, it embeds the records in the call, continuing the chain of servers,
-    /// since a Task another server's call created cannot act for the caller.
+    /// the caller, it embeds the records in the call, continuing the chain of servers, so
+    /// the write's answer holds each record's outcome.
     pub async fn index_written<S: PgKnowledgeSource<D>>(
         &self,
         runtime: &TaskRuntime,

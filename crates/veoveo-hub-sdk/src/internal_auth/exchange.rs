@@ -12,8 +12,9 @@ use super::*;
 /// Bounds token growth and synchronous recursion through registered services.
 pub const MAX_DELEGATION_DEPTH: usize = 8;
 
-/// The originating Task whose live native route constrains a delegated request.
-/// Its server remains explicit when a later server is the immediate actor.
+/// The Task whose live native route constrains a delegated request: the first actor's
+/// Task, or a child Task's own once a server continues the child's request. Its server
+/// remains explicit when a later server is the immediate actor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DelegatingTask {
@@ -38,10 +39,14 @@ impl DelegationContext {
         if self.actors.is_empty() || self.actors.len() > MAX_DELEGATION_DEPTH {
             return Err(InternalTokenError::DelegationDepthExceeded);
         }
-        // Delegated child Tasks cannot acquire delegation, so only the first actor
-        // can own the originating Task. A later actor cannot rename its owner.
+        // The constraining Task belongs to one of the chain's actors: the first actor's
+        // own, or a child Task's once a server continues the child's request. No actor
+        // can name a Task of a server outside the chain.
         if self.task.as_ref().is_some_and(|task| {
-            task.server != self.actors[0].server || task.deployment != self.actors[0].deployment
+            !self
+                .actors
+                .iter()
+                .any(|actor| actor.server == task.server && actor.deployment == task.deployment)
         }) {
             return Err(InternalTokenError::InconsistentClaims);
         }
@@ -63,7 +68,9 @@ pub(super) fn validate_delegation(
         if context.actors.len() + usize::from(acting.is_some()) > MAX_DELEGATION_DEPTH {
             return Err(InternalTokenError::DelegationDepthExceeded);
         }
-        if task.is_some() || expires_at > context.expires_at {
+        // At most one Task constrains a chain: a child Task names its own only when the
+        // context it continues names none.
+        if (task.is_some() && context.task.is_some()) || expires_at > context.expires_at {
             return Err(InternalTokenError::InconsistentClaims);
         }
     }
@@ -671,11 +678,125 @@ mod tests {
             issuer().issue_exchanged(invalid),
             Err(InternalTokenError::InconsistentClaims)
         ));
-        let mut invalid = next_grant(&first.identity, "ledger");
-        invalid.task = Some(OpaqueTaskId::parse("delegated-child-task").unwrap());
+        // A chain names at most one Task: a context that names the originating Task
+        // cannot also carry the immediate actor's own.
+        let mut initial = grant();
+        initial.task = Some(OpaqueTaskId::parse("origin-task").unwrap());
+        let origin = issuer().issue_exchanged(initial).unwrap();
+        let mut invalid = next_grant(&origin.identity, "ledger");
+        invalid.task = Some(OpaqueTaskId::parse("second-task").unwrap());
         assert!(matches!(
             issuer().issue_exchanged(invalid),
             Err(InternalTokenError::InconsistentClaims)
+        ));
+    }
+
+    fn server(slug: &str) -> ActingServer {
+        ActingServer {
+            deployment: acting().deployment,
+            server: ServerSlug::parse(slug).unwrap(),
+            client: OAuthClientId::parse(format!("{slug}-0123456789abcd")).unwrap(),
+        }
+    }
+
+    /// The grant of a child Task: `media`'s Task that `ledger`'s call created, which the
+    /// Hub records with `ledger` as its context's actor and no Task in it.
+    fn child_grant(actors: Vec<ActingServer>) -> ExchangeGrant {
+        let mut child = grant();
+        child.caller.delegation_context = Some(DelegationContext {
+            actors,
+            task: None,
+            expires_at: Utc::now() + TimeDelta::days(7),
+        });
+        child.task = Some(OpaqueTaskId::parse("child-task").unwrap());
+        child
+    }
+
+    #[test]
+    fn a_child_task_reroots_the_chain_and_its_own_task_constrains_it() {
+        let issued = issuer()
+            .issue_exchanged(child_grant(vec![server("ledger")]))
+            .unwrap();
+        let identity = exchanged_verifier()
+            .verify(&issued.bearer_token, &profile_resource())
+            .unwrap();
+        let child_task = DelegatingTask {
+            server: acting().server,
+            deployment: acting().deployment,
+            task: OpaqueTaskId::parse("child-task").unwrap(),
+        };
+        assert_eq!(identity.delegating_task(), Some(child_task.clone()));
+        assert_eq!(
+            claims(&issued.bearer_token)["act"],
+            serde_json::json!({
+                "sub": "media-0123456789abcd",
+                "act": {"sub": "ledger-0123456789abcd"}
+            })
+        );
+        // The child's seven-day context does not shorten the grant's own deadline.
+        assert!(identity.expires_at <= Utc::now() + TimeDelta::seconds(60));
+
+        // The child stores its outputs in Artifact, which admits its token.
+        let token = forwarded_exchange(&identity, "artifact");
+        let at_artifact = verifier("artifact").verify(&token.bearer_token).unwrap();
+        assert_eq!(at_artifact.acting_server().unwrap().as_str(), "media");
+        assert_eq!(at_artifact.acting_task().unwrap().as_str(), "child-task");
+        assert_eq!(at_artifact.delegating_task(), Some(child_task.clone()));
+
+        // Artifact continues onward: the child's Task belongs to a later actor.
+        let onward = next_grant(&identity, "artifact");
+        let context = onward.caller.delegation_context.clone().unwrap();
+        assert_eq!(
+            context
+                .actors
+                .iter()
+                .map(|actor| actor.server.as_str())
+                .collect::<Vec<_>>(),
+            ["ledger", "media"]
+        );
+        assert_eq!(context.task, Some(child_task.clone()));
+        let second = issuer().issue_exchanged(onward).unwrap();
+        assert_eq!(second.identity.delegating_task(), Some(child_task.clone()));
+        let token = forwarded_exchange(&second.identity, "embedding");
+        let at_embedding = verifier("embedding").verify(&token.bearer_token).unwrap();
+        assert_eq!(at_embedding.delegating_task(), Some(child_task));
+        assert_eq!(
+            claims(&token.bearer_token)["act"]["act"]["act"]["act"]["sub"],
+            "ledger-0123456789abcd"
+        );
+    }
+
+    #[test]
+    fn a_child_task_counts_its_actors_and_cannot_name_a_task_outside_its_chain() {
+        let seven = (1..MAX_DELEGATION_DEPTH)
+            .map(|index| server(&format!("hop{index}")))
+            .collect::<Vec<_>>();
+        issuer()
+            .issue_exchanged(child_grant(seven.clone()))
+            .unwrap();
+        let mut eight = seven;
+        eight.push(server("excess"));
+        assert!(matches!(
+            issuer().issue_exchanged(child_grant(eight)),
+            Err(InternalTokenError::DelegationDepthExceeded)
+        ));
+        let mut outside = child_grant(vec![server("ledger")]);
+        outside.task = None;
+        outside.caller.delegation_context.as_mut().unwrap().task = Some(DelegatingTask {
+            server: acting().server,
+            deployment: acting().deployment,
+            task: OpaqueTaskId::parse("not-in-the-chain").unwrap(),
+        });
+        assert!(matches!(
+            issuer().issue_exchanged(outside),
+            Err(InternalTokenError::InconsistentClaims)
+        ));
+        let mut ended = child_grant(vec![server("ledger")]);
+        ended.caller.delegation_context.as_mut().unwrap().expires_at =
+            Utc::now() - TimeDelta::seconds(1);
+        assert!(matches!(
+            issuer().issue_exchanged(ended),
+            Err(InternalTokenError::ExpiredDelegation)
         ));
     }
 

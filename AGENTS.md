@@ -32,9 +32,16 @@ These rules apply to veoveo-hub-sdk.
   querying core's tables.
 - Keep test logic in Rust and tool behavior in each tool's own configuration. Do not add
   a task runner or shell scripts that hold test logic.
-- Pin exact versions. When changing a pin, verify the latest stable release at its
-  source. veoveo-core is pinned to one revision for every core crate.
-- Run `docker build --target check .` on macOS and on Linux before pushing. The `check`
+- `Cargo.toml` states the oldest compatible version of each dependency, such as
+  `serde_json = "1.0.157"`, and the committed `Cargo.lock` holds the exact version every
+  build uses, so a dependency moves only when its lockfile entry is updated. Libraries
+  and programs alike state minimums, so a repository takes a dependency's fix by updating
+  its own lockfile, whatever the libraries it uses require. When raising a
+  minimum or updating a lockfile entry, verify the latest stable release at its source.
+  veoveo-core is pinned to one revision for every core crate.
+- Run `docker build --target check .` on Linux before pushing, and on macOS too when a
+  change affects building or running there, such as the Dockerfile's development stage
+  or platform-specific code. The `check`
   and `cli-build` stages keep Cargo's registry, its Git checkouts and the workspace
   `target/` in BuildKit cache mounts, so consecutive checks reuse compiled crates. These
   caches live only in the build host's BuildKit, are built by the operator from our own

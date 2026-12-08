@@ -87,9 +87,7 @@ LLBC after source locations and serializer/statement identities were removed.
 This is extraction correspondence, not a new native or full-package
 qualification. Charon reads local promoted MIR here; a downstream dependency
 extraction instead receives optimized MIR. Reusing this model downstream retains
-an explicit source-compilation and linking boundary. The measured extraction
-trace and remaining boundaries are recorded in the
-[SDK/Hub extraction record](https://github.com/VeoveoAI/veoveo-docs/blob/main/records/2026-10-30-sdk-hub-extraction-boundaries.md).
+an explicit source-compilation and linking boundary.
 
 Use Aeneas `fdebf20d78e8007bb92fc17068f17fc2e6cfbbbf`, Charon
 `de8736f7c995ac54dc490345cef9ea5143c06c62`, Rust `nightly-2026-09-17` and

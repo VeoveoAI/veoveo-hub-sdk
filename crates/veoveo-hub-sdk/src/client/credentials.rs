@@ -14,9 +14,7 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE},
 };
 use serde::Deserialize;
-use veoveo_oauth::{
-    AssertionError, CLIENT_ASSERTION_TYPE, ClientAssertionKeyId, ClientAssertionSigner,
-};
+use veoveo_oauth::{AssertionError, CLIENT_ASSERTION_TYPE, ClientAssertionSigner};
 use veoveo_types::{OAuthClientId, ScopeName, ServerSlug};
 
 use super::{Bearer, BearerSource, CallError};
@@ -34,8 +32,6 @@ pub enum CredentialsError {
         #[source]
         source: std::io::Error,
     },
-    #[error("{path} names no key: {reason}")]
-    KeySet { path: PathBuf, reason: String },
     #[error("the caller's key cannot sign assertions: {0}")]
     Key(#[from] AssertionError),
     #[error("discovery at {url} failed: {reason}")]
@@ -260,38 +256,16 @@ impl BearerSource for ClientCredentialsBearer {
     }
 }
 
-/// The signer of `client`'s assertions from an installation's caller key files:
-/// `<client>.pem`, an RSA private key, and `<client>.jwks.json`, whose first key's
-/// `kid` names it.
+/// The signer of `client`'s assertions from an installation's caller key file
+/// `<client>.pem`, an ML-DSA-87 PKCS#8 private key. Its `kid` is the key's RFC 9964
+/// thumbprint, as in the `<client>.jwks.json` the Hub registers.
 pub fn caller_signer(
     directory: &Path,
     client: &OAuthClientId,
 ) -> Result<ClientAssertionSigner, CredentialsError> {
-    let read = |path: PathBuf| {
-        std::fs::read(&path).map_err(|source| CredentialsError::KeyFile { path, source })
-    };
-    let key_set_path = directory.join(format!("{client}.jwks.json"));
-    let key_set: serde_json::Value =
-        serde_json::from_slice(&read(key_set_path.clone())?).map_err(|error| {
-            CredentialsError::KeySet {
-                path: key_set_path.clone(),
-                reason: error.to_string(),
-            }
-        })?;
-    let key_id = key_set["keys"][0]["kid"]
-        .as_str()
-        .ok_or_else(|| CredentialsError::KeySet {
-            path: key_set_path.clone(),
-            reason: "its first key has no kid".into(),
-        })
-        .and_then(|kid| {
-            ClientAssertionKeyId::parse(kid).map_err(|error| CredentialsError::KeySet {
-                path: key_set_path.clone(),
-                reason: error.to_string(),
-            })
-        })?;
-    let pem = read(directory.join(format!("{client}.pem")))?;
-    Ok(ClientAssertionSigner::from_rsa_pem(key_id, &pem)?)
+    let path = directory.join(format!("{client}.pem"));
+    let pem = std::fs::read(&path).map_err(|source| CredentialsError::KeyFile { path, source })?;
+    Ok(ClientAssertionSigner::from_pkcs8_pem(&pem)?)
 }
 
 /// RFC 9728 section 3.1: the well-known URL inserted before the resource's path.

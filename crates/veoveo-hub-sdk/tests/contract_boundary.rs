@@ -17,7 +17,7 @@ const RUNTIME_PACKAGES: [&str; 5] = ["rmcp", "tokio", "axum", "reqwest", "sqlx"]
 const SERVER_PACKAGES: [&str; 9] = [
     "rmcp-macros",
     "axum",
-    "jsonwebtoken",
+    "veoveo-jose",
     "opentelemetry",
     "opentelemetry_sdk",
     "tracing-opentelemetry",

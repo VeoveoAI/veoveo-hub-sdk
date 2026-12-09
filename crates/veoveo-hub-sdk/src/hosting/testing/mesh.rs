@@ -155,7 +155,7 @@ impl TestMesh {
         let key = ServerKeyPair::generate().expect("a server key");
         let client = OAuthClientId::parse(format!("{slug}-mesh")).expect("a client identifier");
         let metadata = ClientMetadata::new(
-            *key.public_key(),
+            key.public_key().clone(),
             RegistrationDeclaration {
                 deployment: crate::hosting::testing::deployment_id(),
                 slug: slug.clone(),
@@ -196,7 +196,7 @@ impl TestMesh {
                 exchanges: metadata.grant_types.contains(&GrantType::TokenExchange),
                 declaration,
                 client,
-                key: *key.public_key(),
+                key: key.public_key().clone(),
                 router: None,
             },
         );

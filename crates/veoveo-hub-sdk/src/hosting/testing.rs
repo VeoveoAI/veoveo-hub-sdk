@@ -27,7 +27,7 @@ use std::{collections::BTreeSet, sync::Arc};
 mod mesh;
 pub use mesh::{MESH_PROFILE, RunningMesh, TestMesh};
 
-use crate::registration::{AccessTokenTrust, Ed25519JwkSet, ResourceIndicator};
+use crate::registration::{AccessTokenTrust, MlDsa87JwkSet, ResourceIndicator};
 use axum::{
     Router,
     body::Body,
@@ -61,16 +61,17 @@ pub const TEST_CLIENT: &str = "test-client";
 /// The resource URL test tokens are addressed to.
 pub const TEST_RESOURCE: &str = "https://veoveo.test/mcp";
 
+/// An ML-DSA-87 PKCS#8 private key in seed form (RFC 9881), with the seed 1..=32.
 const PRIVATE_KEY_DER_B64: &str =
-    "MC4CAQAwBQYDK2VwBCIEII4AsVspz8h7mpqvOkgslJP07HfqpiWMZA+6Ii90lVBl";
+    "MDQCAQAwCwYJYIZIAWUDBAMTBCKAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
 
 /// The test signing key, named by its RFC 7638 thumbprint.
 pub fn signing_key() -> HubInternalSigningKey {
     HubInternalSigningKey::new(STANDARD.decode(PRIVATE_KEY_DER_B64).unwrap()).unwrap()
 }
 
-fn test_keys() -> Ed25519JwkSet {
-    Ed25519JwkSet::new(vec![signing_key().verification_key()]).unwrap()
+fn test_keys() -> MlDsa87JwkSet {
+    MlDsa87JwkSet::new(vec![signing_key().verification_key()]).unwrap()
 }
 
 /// A trust bundle holding the test public key.

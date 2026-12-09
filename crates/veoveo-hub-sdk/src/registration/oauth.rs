@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use veoveo_types::{DeploymentId, OAuthClientId, ResourceScheme, ServerSlug, TokenIssuer};
 
 use crate::registration::{
-    AuthorizationDeclaration, DeclarationError, Ed25519JwkSet, RegistrationDeclaration,
+    AuthorizationDeclaration, DeclarationError, MlDsa87JwkSet, RegistrationDeclaration,
     ResourceIndicator, ServerEndpoint, ServerKeySet, ServerPublicKey, ServerVersion,
     authorization::AuthorizationDocument, declaration::http_url, surfaces::SurfacesDocument,
 };
@@ -401,7 +401,7 @@ pub struct AccessTokenTrust {
     pub deployment: DeploymentId,
     /// The Hub's HTTPS issuer URL, as its RFC 8414 metadata announces it.
     pub issuer: TokenIssuer,
-    pub jwks: Ed25519JwkSet,
+    pub jwks: MlDsa87JwkSet,
     /// The `aud` of every token addressed to this server: its registered MCP endpoint.
     pub resource: ResourceIndicator,
 }

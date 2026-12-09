@@ -23,21 +23,15 @@ use std::{
     sync::Arc,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use jsonwebtoken::{
-    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
-    errors::Error as JwtError,
-    jwk::{
-        AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
-    },
-};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use veoveo_jose::{JoseError, Jws, SigningKey, Validation, VerifyingKey};
+use zeroize::Zeroizing;
 
 use crate::registration::{
-    AccessTokenTrust, Ed25519Jwk, Ed25519JwkSet, PermissionsDetail, RepositoryDetail,
-    RepositoryGrant, ResourceIndicator, ServerPublicKey, issuer_url, statement::ServerKeyPair,
+    AccessTokenTrust, MlDsa87Jwk, MlDsa87JwkSet, PermissionsDetail, RepositoryDetail,
+    RepositoryGrant, ResourceIndicator, ServerPublicKey, issuer_url,
 };
 use crate::{
     DeploymentId, HubProfileId, JwtId, OAuthClientId, OpaqueTaskId, Principal, ServerSlug,
@@ -58,156 +52,88 @@ pub const INVOCATION_CLAIM: &str = "https://veoveo.ai/claims/invocation";
 pub const HUB_ROUTING_REQUIRED: &str =
     "This server only accepts requests routed through the Veoveo hub.";
 
-/// The Hub's Ed25519 signing key. Its `kid` is the RFC 7638 thumbprint of its
+/// The Hub's ML-DSA-87 signing key. Its `kid` is the RFC 7638 thumbprint of its
 /// public half.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct HubInternalSigningKey {
-    key_id: String,
+    key: Arc<SigningKey>,
     public_key: ServerPublicKey,
-    private_key_der: Vec<u8>,
 }
 
 impl HubInternalSigningKey {
-    /// Admit an Ed25519 PKCS#8 private key.
+    /// Admit an ML-DSA-87 PKCS#8 private key.
     pub fn new(private_key_der: impl Into<Vec<u8>>) -> Result<Self, InternalTokenError> {
-        ensure_jwt_crypto_provider();
-        let private_key_der = private_key_der.into();
+        let private_key_der = Zeroizing::new(private_key_der.into());
         if private_key_der.is_empty() {
             return Err(InternalTokenError::EmptyPrivateKey);
         }
-        let public_key = *ServerKeyPair::from_pkcs8_der(&private_key_der)
-            .map_err(|_| InternalTokenError::InvalidSigningKey)?
-            .public_key();
+        let key = SigningKey::from_pkcs8(&private_key_der)
+            .map_err(|_| InternalTokenError::InvalidSigningKey)?;
+        let public_key = ServerPublicKey::from_bytes(key.public_key())
+            .map_err(|_| InternalTokenError::InvalidSigningKey)?;
         Ok(Self {
-            key_id: public_key.thumbprint().as_str().to_owned(),
+            key: Arc::new(key),
             public_key,
-            private_key_der,
         })
     }
 
     pub fn key_id(&self) -> &str {
-        &self.key_id
+        self.key.key_id()
     }
 
     /// The verification key servers receive in `veoveo_access_tokens`.
-    pub fn verification_key(&self) -> Ed25519Jwk {
-        Ed25519Jwk::new(self.public_key)
+    pub fn verification_key(&self) -> MlDsa87Jwk {
+        MlDsa87Jwk::new(self.public_key.clone())
     }
 }
+
+impl PartialEq for HubInternalSigningKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.public_key == other.public_key
+    }
+}
+
+impl Eq for HubInternalSigningKey {}
 
 impl fmt::Debug for HubInternalSigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HubInternalSigningKey")
-            .field("key_id", &self.key_id)
-            .field("private_key_der", &"<redacted>")
+            .field("key_id", &self.key_id())
+            .field("private_key", &"<redacted>")
             .finish()
     }
 }
 
+/// The keys a server trusts for the Hub's tokens, by `kid`.
 #[derive(Debug, Clone)]
 pub struct HubInternalTrustBundle {
-    keys: Arc<BTreeMap<String, Jwk>>,
+    keys: Arc<BTreeMap<String, VerifyingKey>>,
 }
 
 impl HubInternalTrustBundle {
-    pub fn new(jwks: JwkSet) -> Result<Self, InternalTokenError> {
-        ensure_jwt_crypto_provider();
-        if jwks.keys.is_empty() {
+    /// Trust every key of an RFC 9964 JWK Set, as `veoveo_access_tokens` carries it.
+    pub fn from_key_set(keys: &MlDsa87JwkSet) -> Result<Self, InternalTokenError> {
+        let mut trusted = BTreeMap::new();
+        for jwk in keys.keys() {
+            let key = VerifyingKey::new(jwk.key().as_bytes())
+                .map_err(|_| InternalTokenError::UnsupportedTrustKey)?;
+            trusted.insert(key.key_id().to_owned(), key);
+        }
+        if trusted.is_empty() {
             return Err(InternalTokenError::EmptyTrustBundle);
         }
-        let mut keys = BTreeMap::new();
-        for jwk in jwks.keys {
-            let thumbprint = validate_verification_jwk(&jwk)?;
-            DecodingKey::from_jwk(&jwk).map_err(InternalTokenError::Jwt)?;
-            let key_id = validate_key_id(
-                jwk.common
-                    .key_id
-                    .clone()
-                    .ok_or(InternalTokenError::MissingKeyId)?,
-            )?;
-            if key_id != thumbprint {
-                return Err(InternalTokenError::KeyIdNotThumbprint(key_id));
-            }
-            if keys.insert(key_id.clone(), jwk).is_some() {
-                return Err(InternalTokenError::DuplicateKeyId(key_id));
-            }
-        }
         Ok(Self {
-            keys: Arc::new(keys),
+            keys: Arc::new(trusted),
         })
     }
 
     pub fn from_json(value: &str) -> Result<Self, InternalTokenError> {
-        let jwks = serde_json::from_str(value).map_err(InternalTokenError::TrustBundleJson)?;
-        Self::new(jwks)
-    }
-
-    /// The keys a registration response names in `veoveo_access_tokens`.
-    pub fn from_key_set(keys: &Ed25519JwkSet) -> Result<Self, InternalTokenError> {
-        let jwks = serde_json::to_value(keys)
-            .and_then(serde_json::from_value)
-            .map_err(InternalTokenError::TrustBundleJson)?;
-        Self::new(jwks)
+        let keys = serde_json::from_str(value).map_err(InternalTokenError::TrustBundleJson)?;
+        Self::from_key_set(&keys)
     }
 
     pub fn key_ids(&self) -> impl Iterator<Item = &str> {
         self.keys.keys().map(String::as_str)
-    }
-}
-
-fn validate_key_id(value: String) -> Result<String, InternalTokenError> {
-    if value.is_empty()
-        || value.trim() != value
-        || value.chars().any(|character| character.is_control())
-    {
-        return Err(InternalTokenError::InvalidKeyId);
-    }
-    Ok(value)
-}
-
-/// Admit an Ed25519 signature verification key and return its RFC 7638 thumbprint.
-fn validate_verification_jwk(jwk: &Jwk) -> Result<String, InternalTokenError> {
-    if jwk.common.key_algorithm != Some(KeyAlgorithm::EdDSA) {
-        return Err(InternalTokenError::UnsupportedTrustKey);
-    }
-    if jwk
-        .common
-        .public_key_use
-        .as_ref()
-        .is_some_and(|usage| usage != &PublicKeyUse::Signature)
-    {
-        return Err(InternalTokenError::UnsupportedTrustKey);
-    }
-    if jwk
-        .common
-        .key_operations
-        .as_ref()
-        .is_some_and(|operations| {
-            operations.is_empty()
-                || operations
-                    .iter()
-                    .any(|operation| operation != &KeyOperations::Verify)
-        })
-    {
-        return Err(InternalTokenError::UnsupportedTrustKey);
-    }
-    match &jwk.algorithm {
-        AlgorithmParameters::OctetKeyPair(parameters)
-            if parameters.curve == EllipticCurve::Ed25519 =>
-        {
-            URL_SAFE_NO_PAD
-                .decode(&parameters.x)
-                .ok()
-                .and_then(|key| <[u8; 32]>::try_from(key).ok())
-                .map(|key| {
-                    ServerPublicKey::from_bytes(key)
-                        .thumbprint()
-                        .as_str()
-                        .to_owned()
-                })
-                .ok_or(InternalTokenError::UnsupportedTrustKey)
-        }
-        _ => Err(InternalTokenError::UnsupportedTrustKey),
     }
 }
 
@@ -384,15 +310,10 @@ impl HubInternalTokenIssuer {
 
     /// Sign claims as an RFC 9068 access token.
     fn sign(&self, claims: &impl Serialize) -> Result<String, InternalTokenError> {
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
-        header.kid = Some(self.signing_key.key_id.clone());
-        encode(
-            &header,
-            claims,
-            &EncodingKey::from_ed_der(&self.signing_key.private_key_der),
-        )
-        .map_err(InternalTokenError::Jwt)
+        self.signing_key
+            .key
+            .sign(Some(ACCESS_TOKEN_TYPE), claims)
+            .map_err(InternalTokenError::Jose)
     }
 
     fn create_identity(
@@ -414,7 +335,6 @@ impl HubInternalTokenIssuer {
             delegation_context,
             expires_at,
         } = request;
-        ensure_jwt_crypto_provider();
         // Only a call another server made comes from that server's Task.
         let expires_at = delegation_context
             .as_ref()
@@ -694,11 +614,8 @@ fn decode_access_token<T: serde::de::DeserializeOwned>(
     audience: &str,
     trust_bundle: &HubInternalTrustBundle,
 ) -> Result<T, InternalTokenError> {
-    ensure_jwt_crypto_provider();
-    let header = decode_header(bearer_token).map_err(InternalTokenError::Jwt)?;
-    if header.alg != Algorithm::EdDSA {
-        return Err(InternalTokenError::UnsupportedTokenAlgorithm(header.alg));
-    }
+    let jws = Jws::parse(bearer_token).map_err(InternalTokenError::Jose)?;
+    let header = jws.header();
     // RFC 9068 §4: reject any type other than `at+jwt` or `application/at+jwt`.
     if !header.typ.as_deref().is_some_and(|typ| {
         typ.eq_ignore_ascii_case(ACCESS_TOKEN_TYPE)
@@ -706,22 +623,25 @@ fn decode_access_token<T: serde::de::DeserializeOwned>(
     }) {
         return Err(InternalTokenError::UnsupportedTokenType);
     }
-    let key_id = header.kid.ok_or(InternalTokenError::MissingKeyId)?;
-    let jwk = trust_bundle
+    let key_id = header
+        .kid
+        .as_deref()
+        .ok_or(InternalTokenError::MissingKeyId)?;
+    let key = trust_bundle
         .keys
-        .get(&key_id)
-        .ok_or_else(|| InternalTokenError::UnknownKeyId(key_id.clone()))?;
-    let decoding_key = DecodingKey::from_jwk(jwk).map_err(InternalTokenError::Jwt)?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
-    validation.algorithms = vec![Algorithm::EdDSA];
-    validation.validate_nbf = true;
-    validation.leeway = 0;
-    validation.set_issuer(&[issuer.as_str()]);
-    validation.set_audience(&[audience]);
-    validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub", "nbf"]);
-    Ok(decode::<T>(bearer_token, &decoding_key, &validation)
-        .map_err(InternalTokenError::Jwt)?
-        .claims)
+        .get(key_id)
+        .ok_or_else(|| InternalTokenError::UnknownKeyId(key_id.to_owned()))?;
+    let claims = jws.verify_claims(key).map_err(InternalTokenError::Jose)?;
+    Validation {
+        issuer: Some(issuer.as_str()),
+        audience: Some(audience),
+        required: &["exp", "iat", "iss", "aud", "sub", "nbf"],
+        now: Some(Utc::now().timestamp()),
+    }
+    .check(&claims)
+    .map_err(InternalTokenError::Jose)?;
+    serde_json::from_value(serde_json::Value::Object(claims))
+        .map_err(|_| InternalTokenError::Jose(JoseError::Claims))
 }
 
 /// A fresh `jti`: a UUIDv7.
@@ -730,10 +650,6 @@ fn fresh_jwt_id() -> Result<JwtId, InternalTokenError> {
         Ok(id) => Ok(id),
         Err(error) => Err(InternalTokenError::Identifier(error)),
     }
-}
-
-fn ensure_jwt_crypto_provider() {
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
 }
 
 /// RFC 9068 §2.2 claims of every token the Hub forwards. `iss` is the Hub's
@@ -950,21 +866,16 @@ impl AccessTokenClaims {
 pub enum InternalTokenError {
     DeploymentMismatch,
     EmptyPrivateKey,
-    /// The signing key is not an Ed25519 PKCS#8 document.
+    /// The signing key is not an ML-DSA-87 PKCS#8 document.
     InvalidSigningKey,
     /// The issuer is not an HTTPS URL without credentials, query or fragment.
     InvalidIssuer,
-    /// A trust key's `kid` is not its RFC 7638 thumbprint.
-    KeyIdNotThumbprint(String),
     /// The token's `jti` is not a UUIDv7.
     InvalidTokenId,
-    InvalidKeyId,
     EmptyTrustBundle,
     MissingKeyId,
-    DuplicateKeyId(String),
     UnknownKeyId(String),
     UnsupportedTrustKey,
-    UnsupportedTokenAlgorithm(Algorithm),
     /// The JOSE header `typ` is not `at+jwt` (RFC 9068 §4).
     UnsupportedTokenType,
     ExpiredDelegation,
@@ -987,7 +898,8 @@ pub enum InternalTokenError {
     },
     Identifier(IdentifierError),
     TrustBundleJson(serde_json::Error),
-    Jwt(JwtError),
+    /// The token is not an ML-DSA-87 JWS that verifies, or its registered claims fail.
+    Jose(JoseError),
 }
 
 impl fmt::Display for InternalTokenError {
@@ -996,30 +908,17 @@ impl fmt::Display for InternalTokenError {
             Self::DeploymentMismatch => f.write_str("internal token targets another deployment"),
             Self::EmptyPrivateKey => f.write_str("internal signing private key is empty"),
             Self::InvalidSigningKey => {
-                f.write_str("internal signing key is not an Ed25519 PKCS#8 document")
+                f.write_str("internal signing key is not an ML-DSA-87 PKCS#8 document")
             }
             Self::InvalidIssuer => f.write_str("token issuer must be an https URL"),
-            Self::KeyIdNotThumbprint(key_id) => {
-                write!(
-                    f,
-                    "trust key `{key_id}` is not named by its RFC 7638 thumbprint"
-                )
-            }
             Self::InvalidTokenId => f.write_str("token jti must be a UUIDv7"),
-            Self::InvalidKeyId => f.write_str("internal signing key id is empty or invalid"),
             Self::EmptyTrustBundle => f.write_str("internal trust JWKS contains no keys"),
             Self::MissingKeyId => f.write_str("internal token or trust key is missing kid"),
-            Self::DuplicateKeyId(key_id) => {
-                write!(f, "internal trust JWKS contains duplicate kid `{key_id}`")
-            }
             Self::UnknownKeyId(key_id) => {
                 write!(f, "internal token references unknown kid `{key_id}`")
             }
             Self::UnsupportedTrustKey => {
-                f.write_str("internal trust JWKS must contain Ed25519 verification keys")
-            }
-            Self::UnsupportedTokenAlgorithm(algorithm) => {
-                write!(f, "internal token algorithm `{algorithm:?}` is not EdDSA")
+                f.write_str("internal trust JWKS must contain ML-DSA-87 verification keys")
             }
             Self::UnsupportedTokenType => {
                 f.write_str("forwarded token type must be at+jwt (RFC 9068)")
@@ -1055,7 +954,7 @@ impl fmt::Display for InternalTokenError {
             }
             Self::Identifier(err) => write!(f, "invalid internal token identifier: {err}"),
             Self::TrustBundleJson(err) => write!(f, "invalid internal trust JWKS: {err}"),
-            Self::Jwt(err) => write!(f, "internal token JWT validation failed: {err}"),
+            Self::Jose(err) => write!(f, "internal token validation failed: {err}"),
         }
     }
 }
@@ -1071,6 +970,7 @@ fn timestamp_to_datetime(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use chrono::TimeDelta;
 
     use super::*;
@@ -1173,16 +1073,11 @@ pub(crate) mod tests {
         let identity = issuer
             .create_identity(forwarded("time", &["map.read"]))
             .unwrap();
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
-        header.kid = Some(signing_key().key_id().to_owned());
         let sign = |claims: &serde_json::Value| {
-            encode(
-                &header,
-                claims,
-                &EncodingKey::from_ed_der(&signing_key().private_key_der),
-            )
-            .unwrap()
+            signing_key()
+                .key
+                .sign(Some(ACCESS_TOKEN_TYPE), claims)
+                .unwrap()
         };
         let forged = serde_json::to_value(AccessTokenClaims::from_identity(&identity)).unwrap();
         assert!(matches!(
@@ -1318,16 +1213,11 @@ pub(crate) mod tests {
                 identity
             })
             .unwrap();
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
-        header.kid = Some(signing_key().key_id().to_owned());
         let sign = |claims: &serde_json::Value| {
-            encode(
-                &header,
-                claims,
-                &EncodingKey::from_ed_der(&signing_key().private_key_der),
-            )
-            .unwrap()
+            signing_key()
+                .key
+                .sign(Some(ACCESS_TOKEN_TYPE), claims)
+                .unwrap()
         };
         let claims = serde_json::to_value(AccessTokenClaims::from_identity(&identity)).unwrap();
         assert!(verifier.verify(&sign(&claims)).is_ok());
@@ -1395,16 +1285,11 @@ pub(crate) mod tests {
         );
         assert_eq!(claims[INVOCATION_CLAIM]["acting_server"], "media");
 
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
-        header.kid = Some(signing_key().key_id().to_owned());
         let sign = |claims: &serde_json::Value| {
-            encode(
-                &header,
-                claims,
-                &EncodingKey::from_ed_der(&signing_key().private_key_der),
-            )
-            .unwrap()
+            signing_key()
+                .key
+                .sign(Some(ACCESS_TOKEN_TYPE), claims)
+                .unwrap()
         };
         // The prior actor and the acting server travel together.
         let mut unnamed = claims.clone();
@@ -1458,21 +1343,16 @@ pub(crate) mod tests {
             issuer().issue(direct),
             Err(InternalTokenError::InconsistentClaims)
         ));
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
-        header.kid = Some(signing_key().key_id().to_owned());
         let mut orphaned = claims;
         orphaned["act"] = serde_json::json!({"sub": TEST_ISSUER});
         orphaned[INVOCATION_CLAIM]
             .as_object_mut()
             .unwrap()
             .remove("acting_server");
-        let token = encode(
-            &header,
-            &orphaned,
-            &EncodingKey::from_ed_der(&signing_key().private_key_der),
-        )
-        .unwrap();
+        let token = signing_key()
+            .key
+            .sign(Some(ACCESS_TOKEN_TYPE), &orphaned)
+            .unwrap();
         assert!(matches!(
             verifier("time").verify(&token),
             Err(InternalTokenError::InconsistentClaims)
@@ -1489,13 +1369,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_non_eddsa_trust_keys() {
-        assert!(matches!(
-            HubInternalTrustBundle::from_json(
-                r#"{"keys":[{"kty":"oct","k":"c2VjcmV0","alg":"HS256","kid":"bad"}]}"#
-            ),
-            Err(InternalTokenError::UnsupportedTrustKey)
-        ));
+    fn trust_bundles_hold_only_ml_dsa_87_keys() {
+        for other in [
+            r#"{"keys":[{"kty":"oct","k":"c2VjcmV0","alg":"HS256","kid":"bad"}]}"#,
+            r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","alg":"EdDSA","use":"sig","kid":"kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"}]}"#,
+        ] {
+            assert!(matches!(
+                HubInternalTrustBundle::from_json(other),
+                Err(InternalTokenError::TrustBundleJson(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn tokens_of_other_algorithms_are_refused() {
+        let issued = issuer().issue(forwarded("media", &[])).unwrap();
+        let (_, rest) = issued.bearer_token.split_once('.').unwrap();
+        for alg in ["EdDSA", "ES256", "none"] {
+            let header = URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"alg": alg, "typ": ACCESS_TOKEN_TYPE, "kid": signing_key().key_id()})
+                    .to_string(),
+            );
+            assert!(matches!(
+                verifier("media").verify(&format!("{header}.{rest}")),
+                Err(InternalTokenError::Jose(JoseError::UnsupportedHeader))
+            ));
+        }
     }
 
     #[test]
@@ -1525,7 +1424,10 @@ pub(crate) mod tests {
         let err = verifier("simulation")
             .verify(&issued.bearer_token)
             .expect_err("wrong server audience should be rejected");
-        assert!(matches!(err, InternalTokenError::Jwt(_)));
+        assert!(matches!(
+            err,
+            InternalTokenError::Jose(JoseError::Claim("aud"))
+        ));
         // The right resource URL with another server's name is refused too.
         let crossed = HubInternalTokenVerifier::new(
             TokenIssuer::parse(TEST_ISSUER).unwrap(),
@@ -1543,7 +1445,7 @@ pub(crate) mod tests {
     }
 
     fn generated_key() -> HubInternalSigningKey {
-        HubInternalSigningKey::new(ServerKeyPair::generate().unwrap().pkcs8_der()).unwrap()
+        HubInternalSigningKey::new(SigningKey::generate().unwrap().1.to_vec()).unwrap()
     }
 
     #[test]
@@ -1564,7 +1466,7 @@ pub(crate) mod tests {
     fn signing_keys_are_named_by_their_thumbprint() {
         let key = signing_key();
         assert_eq!(key.key_id(), key.verification_key().kid().as_str());
-        let rotation = Ed25519JwkSet::new(vec![
+        let rotation = MlDsa87JwkSet::new(vec![
             key.verification_key(),
             generated_key().verification_key(),
         ])
@@ -1573,12 +1475,12 @@ pub(crate) mod tests {
         assert_eq!(bundle.key_ids().count(), 2);
         assert!(bundle.key_ids().any(|kid| kid == key.key_id()));
         // A trust key named by anything but its thumbprint is refused.
-        let x = key.verification_key().key().x();
+        let public = key.verification_key().key().public();
         assert!(matches!(
             HubInternalTrustBundle::from_json(&format!(
-                r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{x}","alg":"EdDSA","use":"sig","kid":"key-1"}}]}}"#
+                r#"{{"keys":[{{"kty":"AKP","pub":"{public}","alg":"ML-DSA-87","use":"sig","kid":"key-1"}}]}}"#
             )),
-            Err(InternalTokenError::KeyIdNotThumbprint(_))
+            Err(InternalTokenError::TrustBundleJson(_))
         ));
     }
 
@@ -1587,7 +1489,7 @@ pub(crate) mod tests {
         let trust = AccessTokenTrust {
             deployment: deployment_id(),
             issuer: TokenIssuer::parse(TEST_ISSUER).unwrap(),
-            jwks: Ed25519JwkSet::new(vec![signing_key().verification_key()]).unwrap(),
+            jwks: MlDsa87JwkSet::new(vec![signing_key().verification_key()]).unwrap(),
             resource: resource("time"),
         };
         let issued = issuer().issue(forwarded("time", &[])).unwrap();
@@ -1601,9 +1503,9 @@ pub(crate) mod tests {
     fn trust_bundle_rejects_malformed_public_key() {
         assert!(matches!(
             HubInternalTrustBundle::from_json(
-                r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"eA","alg":"EdDSA","use":"sig","kid":"key-1"}]}"#
+                r#"{"keys":[{"kty":"AKP","pub":"eA","alg":"ML-DSA-87","use":"sig","kid":"key-1"}]}"#
             ),
-            Err(InternalTokenError::UnsupportedTrustKey)
+            Err(InternalTokenError::TrustBundleJson(_))
         ));
     }
 }

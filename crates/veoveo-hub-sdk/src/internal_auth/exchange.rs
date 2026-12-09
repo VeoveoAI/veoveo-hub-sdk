@@ -260,7 +260,6 @@ impl HubInternalTokenIssuer {
         &self,
         grant: ExchangeGrant,
     ) -> Result<IssuedExchangedToken, InternalTokenError> {
-        ensure_jwt_crypto_provider();
         // JWT times are whole seconds; the issued identity carries what the token says.
         let whole = |time: DateTime<Utc>| timestamp_to_datetime(time.timestamp(), "iat");
         let now = whole(Utc::now())?;
@@ -423,6 +422,7 @@ impl ExchangedTokenVerifier {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use chrono::TimeDelta;
 
     use super::super::request_tests::direct_call;

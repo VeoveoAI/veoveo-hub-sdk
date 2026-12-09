@@ -4,8 +4,8 @@
 //! `iss` and `sub` name the registration's client identifier, `aud` the token endpoint
 //! URL, `jti` is a UUIDv7, and the assertion lives at most 60 seconds. The Hub
 //! records each `jti` until the assertion expires, so an assertion authenticates once.
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use veoveo_types::OAuthClientId;
@@ -13,7 +13,7 @@ use veoveo_types::OAuthClientId;
 use crate::JwtId;
 use crate::registration::{
     ServerPublicKey,
-    statement::{CLOCK_SKEW, MAX_STATEMENT_LIFETIME, ServerKeyPair, StatementError},
+    statement::{CLOCK_SKEW, MAX_STATEMENT_LIFETIME, ServerKeyPair, StatementError, verify_jwt},
 };
 
 /// RFC 7523 §2.2 `client_assertion_type`.
@@ -46,7 +46,6 @@ impl ServerKeyPair {
         token_endpoint: &url::Url,
         now: DateTime<Utc>,
     ) -> Result<SecretString, StatementError> {
-        ensure_crypto_provider();
         let claims = AssertionClaims {
             iss: client.clone(),
             sub: client.clone(),
@@ -55,23 +54,15 @@ impl ServerKeyPair {
             exp: (now + MAX_STATEMENT_LIFETIME).timestamp(),
             jti: uuid::Uuid::now_v7().to_string(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some("JWT".into());
-        header.kid = Some(self.public_key().thumbprint().into());
-        jsonwebtoken::encode(
-            &header,
-            &claims,
-            &EncodingKey::from_ed_der(self.pkcs8_der()),
-        )
-        .map(SecretString::from)
-        .map_err(|_| StatementError::Signing)
+        self.sign_jwt(&claims).map(SecretString::from)
     }
 }
 
 /// The client an assertion names in `sub`, before verification, to find its key.
 pub fn asserted_client(assertion: &str) -> Option<OAuthClientId> {
-    let claims = jsonwebtoken::dangerous::insecure_decode::<AssertionClaims>(assertion).ok()?;
-    (claims.claims.iss == claims.claims.sub).then_some(claims.claims.sub)
+    let payload = URL_SAFE_NO_PAD.decode(assertion.split('.').nth(1)?).ok()?;
+    let claims = serde_json::from_slice::<AssertionClaims>(&payload).ok()?;
+    (claims.iss == claims.sub).then_some(claims.sub)
 }
 
 /// Verify an assertion for `client`, signed by `key`, addressed to `token_endpoint`.
@@ -82,26 +73,7 @@ pub fn verify_client_assertion(
     token_endpoint: &url::Url,
     now: DateTime<Utc>,
 ) -> Result<VerifiedServerAssertion, StatementError> {
-    ensure_crypto_provider();
-    let header =
-        jsonwebtoken::decode_header(assertion).map_err(|_| StatementError::InvalidSignature)?;
-    let thumbprint = key.thumbprint();
-    if header.alg != Algorithm::EdDSA || header.kid.as_deref() != Some(thumbprint.as_str()) {
-        return Err(StatementError::Rejected(
-            "header must name the registered key",
-        ));
-    }
-    let decoding =
-        DecodingKey::from_ed_components(&key.x()).map_err(|_| StatementError::InvalidSignature)?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
-    validation.set_audience(&[token_endpoint.as_str()]);
-    validation.set_issuer(&[client.as_str()]);
-    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-    validation.leeway = 0;
-    validation.validate_exp = false;
-    let claims = jsonwebtoken::decode::<AssertionClaims>(assertion, &decoding, &validation)
-        .map_err(|_| StatementError::InvalidSignature)?
-        .claims;
+    let claims: AssertionClaims = verify_jwt(assertion, key, client.as_str(), token_endpoint)?;
     if &claims.sub != client {
         return Err(StatementError::Rejected("subject is not the client"));
     }
@@ -131,10 +103,6 @@ pub fn verify_client_assertion(
         jwt_id,
         expires_at,
     })
-}
-
-fn ensure_crypto_provider() {
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
 }
 
 #[cfg(test)]

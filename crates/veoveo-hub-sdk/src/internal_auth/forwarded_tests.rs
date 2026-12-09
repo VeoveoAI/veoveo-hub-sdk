@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use crate::registration::{AccessTokenTrust, Ed25519JwkSet, statement::ServerKeyPair};
+use crate::registration::{AccessTokenTrust, MlDsa87JwkSet};
 use axum::{
     Json, Router,
     extract::State,
@@ -31,9 +31,9 @@ pub(crate) fn http() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-/// A fresh Ed25519 signing key.
+/// A fresh ML-DSA-87 signing key.
 pub(crate) fn generated_key() -> HubInternalSigningKey {
-    HubInternalSigningKey::new(ServerKeyPair::generate().unwrap().pkcs8_der()).unwrap()
+    HubInternalSigningKey::new(veoveo_jose::SigningKey::generate().unwrap().1.to_vec()).unwrap()
 }
 
 #[derive(Clone, Default)]
@@ -149,8 +149,8 @@ impl Drop for KeyServer {
     }
 }
 
-fn key_set(keys: &[&HubInternalSigningKey]) -> Ed25519JwkSet {
-    Ed25519JwkSet::new(keys.iter().map(|key| key.verification_key()).collect()).unwrap()
+fn key_set(keys: &[&HubInternalSigningKey]) -> MlDsa87JwkSet {
+    MlDsa87JwkSet::new(keys.iter().map(|key| key.verification_key()).collect()).unwrap()
 }
 
 fn verifier(

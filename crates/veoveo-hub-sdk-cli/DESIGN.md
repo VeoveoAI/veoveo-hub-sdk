@@ -21,7 +21,7 @@ tests drive the same modules against a running installation.
 | OAuth 2.0 for Native Apps, RFC 8252 | the loopback redirect of section 7.3: plain HTTP to an IP literal, section 8.3, on the registered port, since Hub matches a redirect URI exactly; the system browser opens the authorization endpoint |
 | Refresh tokens, RFC 6749 section 6 | the stored grant renews with `grant_type=refresh_token`, `client_id` and `resource` and no scope, which Hub refuses on refresh; a rotated refresh token replaces the spent one, and a response without one leaves the current one in force |
 | Token revocation, RFC 7009 | `logout` revokes the refresh token with `token_type_hint=refresh_token` when the metadata names a revocation endpoint |
-| JWT client authentication, RFC 7523 | an RS256 `client_assertion` signed with the caller's private key, whose key ID is the first key of the caller's JWK Set |
+| JWT client authentication, RFC 7523 | an ML-DSA-87 `client_assertion` (RFC 9964) signed with the caller's private key, whose key ID is the key's RFC 7638 thumbprint |
 | RFC 6570 URI Templates | the use-case tests address an event by expanding the template Time advertises with core's `ResourceTemplateUri` |
 | Chat Completions API, OpenAI-compatible | an adapter the CLI owns, not a Veoveo contract: non-streaming `POST {base}/chat/completions` with each MCP tool as a `function` whose `parameters` is its input schema as the Hub publishes it, `tool_choice` `auto` and `max_tokens`; qualified with the Hugging Face Inference Providers router |
 | JSON Schema 2020-12 | tool input schemas pass to the model unchanged, in the profile [the server contract](../veoveo-hub-sdk/DESIGN.md#schemas-and-types) publishes, where every typed argument declares one `type` |
@@ -46,7 +46,7 @@ tests drive the same modules against a running installation.
 
 Global flags name the Hub and the caller. `--hub` is the Hub's public origin
 (default `http://vv-hub.internal:8080`), which tokens and assertions name. `--keys`
-is the directory holding `<caller>.pem` and `<caller>.jwks.json`, and `--caller` the
+is the directory holding the caller's ML-DSA-87 key `<caller>.pem`, and `--caller` the
 OAuth client to act as (default `acceptance-member`). `--connect` sends requests for the
 origin's host to another socket address while each request keeps the origin's name, so
 a host reaches a local installation's published edge:

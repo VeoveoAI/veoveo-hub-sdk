@@ -114,7 +114,7 @@ impl KeyDirectory {
     ) -> Result<ClientMetadata, ClientError> {
         let key = self.load_or_generate()?;
         Ok(ClientMetadata::new(
-            *key.public_key(),
+            key.public_key().clone(),
             declaration,
             authorization,
         )?)

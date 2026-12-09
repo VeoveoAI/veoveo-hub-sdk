@@ -52,8 +52,8 @@ required kernel login optional.
 | OAuth 2.0 Dynamic Client Registration Management, RFC 7592 | Read (`GET`), update (`PUT`) and delete (`DELETE`) at `registration_client_uri` with the registration access token. An update replaces the registered metadata. |
 | OAuth 2.0, RFC 6749 §8.2 | Registration members without a standard equivalent take the `veoveo_` vendor prefix in snake_case. |
 | Bearer tokens, RFC 6750 | Initial access token, registration access token and forwarded access token travel in `Authorization: Bearer`. Every 401 carries `WWW-Authenticate: Bearer`, with `error="invalid_token"` once a token was sent. |
-| JWT, RFC 7519, with JWS, RFC 7515, and EdDSA over Ed25519, RFC 8037 | Software statements and forwarded access tokens. `alg` is `EdDSA`; no other algorithm verifies. Times in OAuth documents are NumericDate seconds. |
-| JWK and JWK Set, RFC 7517, and JWK Thumbprint, RFC 7638 | Ed25519 `OKP` keys with `kid`, `alg: EdDSA` and `use: sig`. Every `kid`, a server's or the Hub's, is the key's RFC 7638 thumbprint. |
+| JWT, RFC 7519, with JWS, RFC 7515, and ML-DSA, FIPS 204, in JOSE, RFC 9964 | Software statements, client assertions and forwarded access tokens, signed and verified by core's `veoveo-jose`. `alg` is `ML-DSA-87` with an empty context; no other algorithm verifies. ML-DSA-87 is the CNSA 2.0 signature, as [the Cryptography section of the architecture](https://github.com/VeoveoAI/veoveo-docs/blob/main/ARCHITECTURE.md#cryptography) sets out. Times in OAuth documents are NumericDate seconds. |
+| JWK and JWK Set, RFC 7517, and JWK Thumbprint, RFC 7638 | RFC 9964 `AKP` keys with `pub`, the 2,592-byte public key, and `kid`, `alg: ML-DSA-87` and `use: sig`. Every `kid`, a server's or the Hub's, is the key's RFC 7638 thumbprint over `alg`, `kty` and `pub` (RFC 9964 section 6). |
 | JWT assertions, RFC 7523 §3 | Claim rules for the software statement: `iss` and `sub` name the server, `aud` is the URL the request is sent to, `jti` is a UUIDv7, and the lifetime is at most 60 seconds. The client assertion of a token exchange (§2.2) follows the same rules with `iss` and `sub` naming the registration's client identifier and `aud` the token endpoint. |
 | JWT access tokens, RFC 9068 | The forwarded identity: `typ: at+jwt`, `iss` is the Hub's HTTPS issuer URL, `aud` is the target server's resource URL, `client_id` names the OAuth client the caller used, `jti` is a UUIDv7, and `scope`, `groups` and `roles` restate the caller. A server, as resource server, takes the verification keys from the issuer's metadata `jwks_uri` as §4 describes. |
 | Resource indicators, RFC 8707 | A forwarded token's `aud` is an absolute URL: the target server's registered MCP endpoint. |
@@ -297,8 +297,8 @@ Authorization: Bearer <installation registration secret>
 Content-Type: application/json
 
 {
-  "jwks": { "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
-                       "kid": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k", "alg": "EdDSA", "use": "sig" }] },
+  "jwks": { "keys": [{ "kty": "AKP", "pub": "<3,456 base64url characters>",
+                       "kid": "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU", "alg": "ML-DSA-87", "use": "sig" }] },
   "token_endpoint_auth_method": "private_key_jwt",
   "grant_types": [],
   "response_types": [],
@@ -348,7 +348,7 @@ group role and schema, creates a login for this registration with
   "software_statement": "<as sent>",
   "veoveo_access_tokens": {
     "issuer": "https://hub.example",
-    "jwks": { "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "...", "kid": "<thumbprint>", "alg": "EdDSA", "use": "sig" }] },
+    "jwks": { "keys": [{ "kty": "AKP", "pub": "...", "kid": "<thumbprint>", "alg": "ML-DSA-87", "use": "sig" }] },
     "resource": "https://time.internal.example/mcp"
   },
   "veoveo_database": {
@@ -391,7 +391,7 @@ and `AppOrigin`.
 
 The software statement proves that the registering process holds the private key in
 `jwks` and binds that key to every declaration. It is a JWT whose header carries
-`alg: EdDSA` and the key's thumbprint as `kid`, and whose claims are the request's
+`alg: ML-DSA-87` and the key's thumbprint as `kid`, and whose claims are the request's
 client metadata together with:
 
 | Claim | Value |
@@ -470,7 +470,7 @@ describes. It then forwards the request with a fresh RFC 9068 access token signe
 one of the keys in `veoveo_access_tokens`:
 
 ```json
-{ "typ": "at+jwt", "alg": "EdDSA", "kid": "<RFC 7638 thumbprint>" }
+{ "typ": "at+jwt", "alg": "ML-DSA-87", "kid": "<RFC 7638 thumbprint>" }
 ```
 
 ```json
@@ -518,7 +518,7 @@ lowercase hexadecimal digits, and its actions, each 1 to 64 of `a`–`z` and `-`
 SDK carries without a closed vocabulary, so a runner decides by the grant Lore decides
 by. A server verifies the token and rejects it when:
 
-- `typ` is neither `at+jwt` nor `application/at+jwt`, or `alg` is not `EdDSA`;
+- `typ` is neither `at+jwt` nor `application/at+jwt`, or `alg` is not `ML-DSA-87`;
 - `kid` names no key the server holds after [key refresh](#key-refresh), or the
   signature fails;
 - `iss` differs from the registered issuer, `aud` differs from the registered
@@ -613,7 +613,7 @@ the server, as RFC 9068 §4 describes:
    requires its `issuer` to equal that issuer (§3.3);
 2. reads the JWK Set at the metadata's `jwks_uri`, which uses `https`, or `http` on a
    local host, and carries no credentials, query or fragment;
-3. keeps the set's Ed25519 keys in the shape of `veoveo_access_tokens`, each named by
+3. keeps the set's ML-DSA-87 keys in the shape of `veoveo_access_tokens`, each named by
    its RFC 7638 thumbprint, and ignores every other entry, as RFC 7517 §5 asks;
 4. replaces its keys with that set when the set holds the token's key, and verifies the
    token again.
@@ -730,7 +730,8 @@ let server = HostedServer::for_domain::<TimeDomain>()
 tokio::spawn(async move { client.maintain(registration, shutdown_signal()).await });
 ```
 
-`KeyDirectory` generates the Ed25519 key on first start and stores it as PKCS#8 in
+`KeyDirectory` generates the ML-DSA-87 key on first start and stores it as PKCS#8 in
+seed form (RFC 9881) in
 `server-key.p8`, readable only by its owner and written atomically. Restarts reuse the
 key. `KeyDirectory::prepare(declaration, authorization)` emits exact `ClientMetadata`
 with that persisted key entirely offline: no Hub token, application database or
@@ -777,7 +778,7 @@ supplies `reqwest::Client` and installs a rustls crypto provider before HTTPS.
 authorization detail, including the surfaces, the `app_origin` requirement and the
 response members that name where the Hub serves them, and validates the examples
 against the generated JSON Schemas.
-It checks the RFC 7638 thumbprint against RFC 8037 Appendix A. `tests/client.rs` runs
+It checks the RFC 7638 thumbprint against the RFC 9964 Appendix A key. `tests/client.rs` runs
 the registration client against an in-process endpoint that applies the admission
 steps above: registration, read, update with token rotation, an update of a removed
 registration, removal at shutdown, the pinned key and the initial access token. The software statement

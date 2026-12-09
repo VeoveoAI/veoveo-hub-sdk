@@ -92,7 +92,7 @@ fn admit(
     }
     hub.pinned
         .entry(metadata.slug().clone())
-        .or_insert(*metadata.key());
+        .or_insert_with(|| metadata.key().clone());
     None
 }
 
@@ -138,8 +138,10 @@ fn information(
         access_tokens: AccessTokenTrust {
             deployment: metadata.registration.deployment,
             issuer: TokenIssuer::parse("https://hub.example").unwrap(),
-            jwks: Ed25519JwkSet::new(vec![Ed25519Jwk::new(ServerPublicKey::from_bytes([9; 32]))])
-                .unwrap(),
+            jwks: MlDsa87JwkSet::new(vec![MlDsa87Jwk::new(
+                ServerPublicKey::from_bytes(&[9; ML_DSA_87_PUBLIC_KEY_LEN]).unwrap(),
+            )])
+            .unwrap(),
             resource: ResourceIndicator::from(&metadata.registration.endpoint),
         },
         metadata,
@@ -294,7 +296,7 @@ fn client_declaring(
     authorization: AuthorizationDeclaration,
 ) -> RegistrationClient {
     let metadata = ClientMetadata::new(
-        *key.public_key(),
+        key.public_key().clone(),
         RegistrationDeclaration {
             deployment: veoveo_hub_sdk::hosting::testing::deployment_id(),
             slug: ServerSlug::parse("clock").unwrap(),

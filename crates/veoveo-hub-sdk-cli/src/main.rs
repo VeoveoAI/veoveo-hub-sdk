@@ -44,7 +44,7 @@ struct HubArgs {
     /// local installation publishes its edge.
     #[arg(long, env = "VEOVEO_CLI_CONNECT", global = true)]
     connect: Option<SocketAddr>,
-    /// The directory holding `<caller>.pem` and `<caller>.jwks.json`.
+    /// The directory holding the caller's ML-DSA-87 key `<caller>.pem`.
     #[arg(long, env = "VEOVEO_CLI_KEY_DIRECTORY", global = true)]
     keys: Option<PathBuf>,
     /// The directory holding the grants `login` stores (default

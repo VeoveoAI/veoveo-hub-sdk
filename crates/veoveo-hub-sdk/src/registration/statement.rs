@@ -1,16 +1,16 @@
 //! Server keys and the RFC 7591 software statement that proves a registering server
 //! holds the key in its `jwks`.
 //!
-//! The statement is a JWT signed with the server's Ed25519 key. Its claims are the
+//! The statement is a JWT signed with the server's ML-DSA-87 key. Its claims are the
 //! request's client metadata, including the deployment identity, together with the RFC 7523 §3 assertion claims: issuer and
 //! subject name the server's slug, the audience is the URL the request is sent to, the
 //! `jti` is a UUIDv7, and it lives at most 60 seconds. The Hub rejects a statement
 //! whose metadata differs from the request's, so the signature covers every declaration.
-use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use chrono::{DateTime, TimeDelta, Utc};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use veoveo_jose::{Jws, SigningKey, Validation, VerifyingKey};
 use veoveo_types::ServerSlug;
+use zeroize::Zeroizing;
 
 use crate::registration::{
     ClientMetadata, RegistrationErrorCode, ServerPublicKey, SoftwareStatement,
@@ -25,7 +25,7 @@ pub const CLOCK_SKEW: TimeDelta = TimeDelta::seconds(5);
 pub enum StatementError {
     #[error("server key generation failed")]
     KeyGeneration,
-    #[error("server key is not an Ed25519 PKCS#8 document")]
+    #[error("server key is not an ML-DSA-87 PKCS#8 document")]
     InvalidKey,
     #[error("software statement signing failed")]
     Signing,
@@ -50,7 +50,8 @@ impl StatementError {
 /// A server's private key. The registration client's key directory persists it inside
 /// the server's environment; the public half is pinned to the server's namespace.
 pub struct ServerKeyPair {
-    pkcs8: Vec<u8>,
+    key: SigningKey,
+    pkcs8: Zeroizing<Vec<u8>>,
     public: ServerPublicKey,
 }
 
@@ -65,19 +66,26 @@ impl std::fmt::Debug for ServerKeyPair {
 
 impl ServerKeyPair {
     pub fn generate() -> Result<Self, StatementError> {
-        let document = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
-            .map_err(|_| StatementError::KeyGeneration)?;
-        Self::from_pkcs8_der(document.as_ref())
+        let (_, pkcs8) = SigningKey::generate().map_err(|_| StatementError::KeyGeneration)?;
+        Self::from_pkcs8_der(&pkcs8)
     }
 
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, StatementError> {
-        let pair = Ed25519KeyPair::from_pkcs8(der).map_err(|_| StatementError::InvalidKey)?;
-        let public = <[u8; 32]>::try_from(pair.public_key().as_ref())
+        let key = SigningKey::from_pkcs8(der).map_err(|_| StatementError::InvalidKey)?;
+        let public = ServerPublicKey::from_bytes(key.public_key())
             .map_err(|_| StatementError::InvalidKey)?;
         Ok(Self {
-            pkcs8: der.to_vec(),
-            public: ServerPublicKey::from_bytes(public),
+            key,
+            pkcs8: Zeroizing::new(der.to_vec()),
+            public,
         })
+    }
+
+    /// Sign `claims` as a JWT whose header names this key.
+    pub(crate) fn sign_jwt(&self, claims: &impl Serialize) -> Result<String, StatementError> {
+        self.key
+            .sign(Some("JWT"), claims)
+            .map_err(|_| StatementError::Signing)
     }
 
     pub fn pkcs8_der(&self) -> &[u8] {
@@ -100,7 +108,6 @@ impl ServerKeyPair {
                 "metadata names another key than the signer",
             ));
         }
-        ensure_crypto_provider();
         let claims = StatementClaims {
             iss: metadata.slug().clone(),
             sub: metadata.slug().clone(),
@@ -110,12 +117,7 @@ impl ServerKeyPair {
             jti: uuid::Uuid::now_v7().to_string(),
             metadata: metadata.clone(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.typ = Some("JWT".into());
-        header.kid = Some(self.public.thumbprint().into());
-        let token = jsonwebtoken::encode(&header, &claims, &EncodingKey::from_ed_der(&self.pkcs8))
-            .map_err(|_| StatementError::Signing)?;
-        SoftwareStatement::new(token).map_err(|_| StatementError::Signing)
+        SoftwareStatement::new(self.sign_jwt(&claims)?).map_err(|_| StatementError::Signing)
     }
 }
 
@@ -144,26 +146,8 @@ pub fn verify_statement(
     if pinned.is_some_and(|pinned| pinned != key) {
         return Err(StatementError::UnpinnedKey);
     }
-    ensure_crypto_provider();
-    let header = jsonwebtoken::decode_header(statement.as_str())
-        .map_err(|_| StatementError::InvalidSignature)?;
-    let thumbprint = key.thumbprint();
-    if header.alg != Algorithm::EdDSA || header.kid.as_deref() != Some(thumbprint.as_str()) {
-        return Err(StatementError::Rejected("header must name the jwks key"));
-    }
-    let decoding =
-        DecodingKey::from_ed_components(&key.x()).map_err(|_| StatementError::InvalidSignature)?;
     let slug = metadata.slug().as_str();
-    let mut validation = Validation::new(Algorithm::EdDSA);
-    validation.set_audience(&[audience.as_str()]);
-    validation.set_issuer(&[slug]);
-    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-    validation.leeway = 0;
-    validation.validate_exp = false;
-    let claims =
-        jsonwebtoken::decode::<StatementClaims>(statement.as_str(), &decoding, &validation)
-            .map_err(|_| StatementError::InvalidSignature)?
-            .claims;
+    let claims: StatementClaims = verify_jwt(statement.as_str(), key, slug, audience)?;
     if claims.sub.as_str() != slug {
         return Err(StatementError::Rejected(
             "subject is not the registering server",
@@ -196,8 +180,33 @@ pub fn verify_statement(
     Ok(())
 }
 
-fn ensure_crypto_provider() {
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+/// Verify a JWT signed by `key` whose header names it, issued by `issuer` to `audience`.
+/// Its times are the caller's to check, against [`CLOCK_SKEW`].
+pub(crate) fn verify_jwt<T: DeserializeOwned>(
+    token: &str,
+    key: &ServerPublicKey,
+    issuer: &str,
+    audience: &url::Url,
+) -> Result<T, StatementError> {
+    let jws = Jws::parse(token).map_err(|_| StatementError::InvalidSignature)?;
+    if jws.header().kid.as_deref() != Some(key.thumbprint().as_str()) {
+        return Err(StatementError::Rejected("header must name the key"));
+    }
+    let verifying =
+        VerifyingKey::new(key.as_bytes()).map_err(|_| StatementError::InvalidSignature)?;
+    let claims = jws
+        .verify_claims(&verifying)
+        .map_err(|_| StatementError::InvalidSignature)?;
+    Validation {
+        issuer: Some(issuer),
+        audience: Some(audience.as_str()),
+        required: &["exp", "iss", "aud", "sub"],
+        now: None,
+    }
+    .check(&claims)
+    .map_err(|_| StatementError::InvalidSignature)?;
+    serde_json::from_value(serde_json::Value::Object(claims))
+        .map_err(|_| StatementError::InvalidSignature)
 }
 
 #[cfg(test)]
@@ -211,7 +220,7 @@ mod tests {
 
     fn metadata(key: &ServerKeyPair) -> ClientMetadata {
         ClientMetadata::new(
-            *key.public_key(),
+            key.public_key().clone(),
             RegistrationDeclaration {
                 deployment: crate::hosting::testing::deployment_id(),
                 slug: ServerSlug::parse("time").unwrap(),
@@ -277,7 +286,7 @@ mod tests {
 
         // A statement signed by another key than the one in jwks.
         let mut claimed = metadata.clone();
-        claimed.jwks = crate::registration::ServerKeySet::new(*other.public_key());
+        claimed.jwks = crate::registration::ServerKeySet::new(other.public_key().clone());
         assert!(verify_statement(&statement, &claimed, None, &audience(), now).is_err());
         assert!(other.sign_statement(&metadata, &audience(), now).is_err());
 

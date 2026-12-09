@@ -384,7 +384,7 @@ fn uses_name_other_servers_permissions() {
 
     // RFC 7591 §2: a server that uses others registers the token exchange grant, and
     // one that does not registers none.
-    let consumer = ClientMetadata::new(rfc8037_key(), registration(), declaration).unwrap();
+    let consumer = ClientMetadata::new(rfc9964_key(), registration(), declaration).unwrap();
     assert_eq!(consumer.grant_types, [GrantType::TokenExchange]);
     assert_eq!(
         serde_json::to_value(&consumer).unwrap()["grant_types"],
@@ -414,7 +414,7 @@ fn a_server_that_calls_the_hub_registers_the_token_exchange_grant() {
     );
 
     // Without uses, calling the Hub alone registers the grant, in both spellings.
-    let caller = ClientMetadata::new(rfc8037_key(), registration(), declaration).unwrap();
+    let caller = ClientMetadata::new(rfc9964_key(), registration(), declaration).unwrap();
     assert_eq!(caller.grant_types, [GrantType::TokenExchange]);
     let wire = serde_json::to_value(&caller).unwrap();
     assert_eq!(wire["veoveo_authorization"]["calls_hub"], json!(true));
@@ -485,28 +485,37 @@ fn registration_values_are_admitted_once() {
     assert!(serde_json::from_value::<RegistrationDeclaration>(wire).is_err());
 }
 
-/// RFC 8037 Appendix A.3: the thumbprint of the example Ed25519 key.
-const RFC8037_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-const RFC8037_THUMBPRINT: &str = "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k";
+/// The RFC 9964 Appendix A ML-DSA-87 example key, with its thumbprint as `kid`.
+fn rfc9964_jwk() -> serde_json::Value {
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("data/rfc9964-ml-dsa-87.json")).unwrap();
+    vector["jwk"].clone()
+}
 
-fn rfc8037_key() -> ServerPublicKey {
+fn rfc9964_key() -> ServerPublicKey {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(RFC8037_X)
+        .decode(rfc9964_jwk()["pub"].as_str().unwrap())
         .unwrap();
-    ServerPublicKey::from_bytes(bytes.try_into().unwrap())
+    ServerPublicKey::from_bytes(&bytes).unwrap()
+}
+
+/// A distinct, well-formed public key: the length is all the contract checks.
+fn other_key(fill: u8) -> ServerPublicKey {
+    ServerPublicKey::from_bytes(&[fill; ML_DSA_87_PUBLIC_KEY_LEN]).unwrap()
 }
 
 #[test]
 fn server_keys_are_jwks_identified_by_their_thumbprint() {
-    let key = rfc8037_key();
-    assert_eq!(key.thumbprint().as_str(), RFC8037_THUMBPRINT);
-    let wire = serde_json::to_value(ServerKeySet::new(key)).unwrap();
+    let key = rfc9964_key();
+    let vector = rfc9964_jwk();
+    assert_eq!(key.thumbprint().as_str(), vector["kid"]);
+    let wire = serde_json::to_value(ServerKeySet::new(key.clone())).unwrap();
     assert_eq!(
         wire,
         json!({"keys": [{
-            "kty": "OKP", "crv": "Ed25519", "x": RFC8037_X,
-            "kid": RFC8037_THUMBPRINT, "alg": "EdDSA", "use": "sig"
+            "kty": "AKP", "pub": vector["pub"],
+            "kid": vector["kid"], "alg": "ML-DSA-87", "use": "sig"
         }]})
     );
     assert_eq!(
@@ -525,12 +534,13 @@ fn server_keys_are_jwks_identified_by_their_thumbprint() {
         json!({"keys": []}),
         json!({"keys": [jwk.clone(), jwk.clone()]}),
         with("kid", json!("not-the-thumbprint")),
-        with("kty", json!("RSA")),
-        with("crv", json!("X25519")),
-        with("alg", json!("ES256")),
+        with("kty", json!("OKP")),
+        with("alg", json!("ML-DSA-65")),
+        with("alg", json!("EdDSA")),
         with("use", json!("enc")),
-        with("x", json!("Bwc")),
-        with("d", json!("private")),
+        with("pub", json!("Bwc")),
+        with("priv", json!("private")),
+        with("crv", json!("Ed25519")),
     ] {
         assert!(
             serde_json::from_value::<ServerKeySet>(rejected.clone()).is_err(),
@@ -538,22 +548,22 @@ fn server_keys_are_jwks_identified_by_their_thumbprint() {
         );
     }
     // The Hub's key set rotates several keys, each named by its thumbprint.
-    let next = ServerPublicKey::from_bytes([7; 32]);
+    let next = other_key(7);
     let rotation = json!({"keys": [
-        serde_json::to_value(Ed25519Jwk::new(key)).unwrap(),
-        serde_json::to_value(Ed25519Jwk::new(next)).unwrap()
+        serde_json::to_value(MlDsa87Jwk::new(key)).unwrap(),
+        serde_json::to_value(MlDsa87Jwk::new(next.clone())).unwrap()
     ]});
-    let keys: Ed25519JwkSet = serde_json::from_value(rotation).unwrap();
+    let keys: MlDsa87JwkSet = serde_json::from_value(rotation).unwrap();
     assert_eq!(keys.get(&next.thumbprint()), Some(&next));
     let duplicate = json!({"keys": [jwk.clone(), jwk.clone()]});
-    assert!(serde_json::from_value::<Ed25519JwkSet>(duplicate).is_err());
+    assert!(serde_json::from_value::<MlDsa87JwkSet>(duplicate).is_err());
     let mut named = jwk.clone();
     named["kid"] = json!("hub-1");
-    assert!(serde_json::from_value::<Ed25519JwkSet>(json!({"keys": [named]})).is_err());
+    assert!(serde_json::from_value::<MlDsa87JwkSet>(json!({"keys": [named]})).is_err());
 }
 
 fn metadata() -> ClientMetadata {
-    ClientMetadata::new(rfc8037_key(), registration(), authorization()).unwrap()
+    ClientMetadata::new(rfc9964_key(), registration(), authorization()).unwrap()
 }
 
 const STATEMENT: &str = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJjbG9jayJ9.c2lnbmF0dXJl";
@@ -581,7 +591,7 @@ fn registration_requests_are_rfc7591_client_metadata() {
     assert_eq!(wire["token_endpoint_auth_method"], "private_key_jwt");
     assert_eq!(wire["grant_types"], json!([]));
     assert_eq!(wire["response_types"], json!([]));
-    assert_eq!(wire["jwks"]["keys"][0]["kid"], RFC8037_THUMBPRINT);
+    assert_eq!(wire["jwks"]["keys"][0]["kid"], rfc9964_jwk()["kid"]);
     assert_eq!(wire["software_statement"], STATEMENT);
     assert_eq!(wire["software_id"], "clock");
     assert_eq!(wire["software_version"], "0.1.0");
@@ -632,7 +642,7 @@ fn client_metadata_checks_every_declaration() {
 
     let mut elsewhere = registration();
     elsewhere.slug = ServerSlug::parse("map").unwrap();
-    assert!(ClientMetadata::new(rfc8037_key(), elsewhere, authorization()).is_err());
+    assert!(ClientMetadata::new(rfc9964_key(), elsewhere, authorization()).is_err());
 
     // Kernel and PostgreSQL schemas are not server namespaces.
     for reserved in ["kernel", "identity", "public", "pg-stat"] {
@@ -671,8 +681,8 @@ fn information() -> serde_json::Value {
                 "issuer": "https://hub.example",
                 "deployment": registration().deployment,
                 "jwks": {"keys": [{
-                    "kty": "OKP", "crv": "Ed25519", "x": RFC8037_X,
-                    "kid": RFC8037_THUMBPRINT, "alg": "EdDSA", "use": "sig"
+                    "kty": "AKP", "pub": rfc9964_jwk()["pub"],
+                    "kid": rfc9964_jwk()["kid"], "alg": "ML-DSA-87", "use": "sig"
                 }]},
                 "resource": "https://clock.example/clock/mcp"
             }),
@@ -1120,7 +1130,7 @@ fn surfaced_authorization() -> AuthorizationDeclaration {
 }
 fn surfaced_metadata() -> ClientMetadata {
     ClientMetadata::new(
-        rfc8037_key(),
+        rfc9964_key(),
         surfaced_registration(),
         surfaced_authorization(),
     )
@@ -1217,7 +1227,7 @@ fn surfaces_wire_format_in_discover_and_registration() {
 fn surfaces_are_checked_against_the_mount_limits_and_requirement() {
     let check = |surfaces: SurfacesDeclaration, authorization: AuthorizationDeclaration| {
         ClientMetadata::new(
-            rfc8037_key(),
+            rfc9964_key(),
             RegistrationDeclaration {
                 surfaces: Some(surfaces),
                 ..registration()
@@ -1288,7 +1298,7 @@ fn surfaces_are_checked_against_the_mount_limits_and_requirement() {
         ..surfaces()
     };
     assert!(check(routes_only, surfaced_authorization()).is_err());
-    assert!(ClientMetadata::new(rfc8037_key(), registration(), surfaced_authorization()).is_err());
+    assert!(ClientMetadata::new(rfc9964_key(), registration(), surfaced_authorization()).is_err());
     // An empty declaration is omitted, never sent.
     assert!(check(SurfacesDeclaration::default(), authorization()).is_err());
     // The app origin's requirement names a declared permission.

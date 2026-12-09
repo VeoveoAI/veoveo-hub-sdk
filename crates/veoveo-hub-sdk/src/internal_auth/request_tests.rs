@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::TimeDelta;
 
 #[derive(Deserialize)]
@@ -148,15 +149,7 @@ fn source_expiry_caps_assertions_and_cannot_be_extended_by_a_signed_context() {
     verifier.verify(&issued.bearer_token).unwrap();
     let mut claims = AccessTokenClaims::from_identity(&issued.identity);
     claims.standard.exp += 1;
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.typ = Some(ACCESS_TOKEN_TYPE.into());
-    header.kid = Some(key.key_id().to_owned());
-    let forged = encode(
-        &header,
-        &claims,
-        &EncodingKey::from_ed_der(&key.private_key_der),
-    )
-    .unwrap();
+    let forged = key.key.sign(Some(ACCESS_TOKEN_TYPE), &claims).unwrap();
     assert!(matches!(
         verifier.verify(&forged),
         Err(InternalTokenError::InvalidRequestContext)
@@ -303,27 +296,17 @@ fn forwarded_tokens_reject_other_types_and_unknown_attribution() {
     assert_eq!(issued_header["typ"], ACCESS_TOKEN_TYPE);
     let original: serde_json::Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments.next().unwrap()).unwrap()).unwrap();
-    let sign = |header: &Header, claims: &serde_json::Value| {
-        encode(
-            header,
-            claims,
-            &EncodingKey::from_ed_der(&key.private_key_der),
-        )
-        .unwrap()
-    };
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.typ = Some(ACCESS_TOKEN_TYPE.into());
-    header.kid = Some(key.key_id().to_owned());
-    verifier.verify(&sign(&header, &original)).unwrap();
+    let sign = |typ: Option<&str>, claims: &serde_json::Value| key.key.sign(typ, claims).unwrap();
+    verifier
+        .verify(&sign(Some(ACCESS_TOKEN_TYPE), &original))
+        .unwrap();
     // RFC 9068 §4: `at+jwt` or its full media type, and nothing else.
-    let mut media_type = header.clone();
-    media_type.typ = Some("application/at+jwt".into());
-    verifier.verify(&sign(&media_type, &original)).unwrap();
+    verifier
+        .verify(&sign(Some("application/at+jwt"), &original))
+        .unwrap();
     for typ in [Some("JWT"), Some("application/jwt"), None] {
-        let mut other = header.clone();
-        other.typ = typ.map(str::to_owned);
         assert!(matches!(
-            verifier.verify(&sign(&other, &original)),
+            verifier.verify(&sign(typ, &original)),
             Err(InternalTokenError::UnsupportedTokenType)
         ));
     }
@@ -346,7 +329,9 @@ fn forwarded_tokens_reject_other_types_and_unknown_attribution() {
             }
         }
         assert!(
-            verifier.verify(&sign(&header, &claims)).is_err(),
+            verifier
+                .verify(&sign(Some(ACCESS_TOKEN_TYPE), &claims))
+                .is_err(),
             "{variant}"
         );
     }

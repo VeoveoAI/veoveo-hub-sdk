@@ -39,7 +39,9 @@ pub use grants::{
     PERMISSIONS_DETAIL_TYPE, PermissionsDetail, PermissionsDetailType, REPOSITORY_DETAIL_TYPE,
     RepositoryAction, RepositoryDetail, RepositoryDetailType, RepositoryGrant, RepositoryId,
 };
-pub use jwk::{Ed25519Jwk, Ed25519JwkSet, JwkKeyId, ServerKeySet, ServerPublicKey};
+pub use jwk::{
+    JwkKeyId, ML_DSA_87_PUBLIC_KEY_LEN, MlDsa87Jwk, MlDsa87JwkSet, ServerKeySet, ServerPublicKey,
+};
 pub use oauth::{
     AccessTokenTrust, AppOrigin, AuthorizationServerMetadata, ClientInformation, ClientMetadata,
     ClientRegistrationRequest, ClientUpdateRequest, ContentOrigin, DatabaseGrant,

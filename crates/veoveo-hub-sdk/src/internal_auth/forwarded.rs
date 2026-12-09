@@ -13,7 +13,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crate::registration::{
-    AccessTokenTrust, AuthorizationServerMetadata, DeclarationError, Ed25519Jwk, Ed25519JwkSet,
+    AccessTokenTrust, AuthorizationServerMetadata, DeclarationError, MlDsa87Jwk, MlDsa87JwkSet,
 };
 use parking_lot::RwLock;
 use reqwest::{StatusCode, header::ACCEPT};
@@ -222,7 +222,7 @@ impl IssuerKeySource {
 }
 
 /// An RFC 7517 JWK Set as the issuer publishes it. As RFC 7517 §5 asks, entries the
-/// server does not understand are ignored: only Ed25519 signature keys named by their
+/// server does not understand are ignored: only ML-DSA-87 signature keys named by their
 /// RFC 7638 thumbprint, in the shape of `veoveo_access_tokens`, become trusted.
 #[derive(Deserialize)]
 struct PublishedKeySet {
@@ -232,7 +232,7 @@ struct PublishedKeySet {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PublishedKey {
-    Verification(Ed25519Jwk),
+    Verification(MlDsa87Jwk),
     Other(serde::de::IgnoredAny),
 }
 
@@ -246,7 +246,7 @@ impl PublishedKeySet {
                 PublishedKey::Other(_) => None,
             })
             .collect();
-        let keys = Ed25519JwkSet::new(keys.into_values().collect())
+        let keys = MlDsa87JwkSet::new(keys.into_values().collect())
             .map_err(|_| KeyRefreshError::NoVerificationKey)?;
         HubInternalTrustBundle::from_key_set(&keys).map_err(KeyRefreshError::Keys)
     }
@@ -269,7 +269,7 @@ enum KeyRefreshError {
     IssuerMismatch,
     #[error(transparent)]
     Metadata(#[from] DeclarationError),
-    #[error("the JWK Set holds no Ed25519 verification key")]
+    #[error("the JWK Set holds no ML-DSA-87 verification key")]
     NoVerificationKey,
     #[error(transparent)]
     Keys(InternalTokenError),
@@ -281,9 +281,9 @@ mod tests {
     use crate::internal_auth::tests::signing_key;
 
     #[test]
-    fn published_sets_keep_only_ed25519_verification_keys() {
+    fn published_sets_keep_only_ml_dsa_87_verification_keys() {
         let key = signing_key().verification_key();
-        let mut extended = serde_json::to_value(key).unwrap();
+        let mut extended = serde_json::to_value(&key).unwrap();
         extended["key_ops"] = serde_json::json!(["verify"]);
         let published: PublishedKeySet = serde_json::from_value(serde_json::json!({
             "keys": [
@@ -291,7 +291,8 @@ mod tests {
                 extended,
                 key,
                 key,
-                {"kty": "OKP", "crv": "Ed25519", "x": key.key().x(), "kid": "not-a-thumbprint", "alg": "EdDSA", "use": "sig"}
+                {"kty": "AKP", "pub": key.key().public(), "kid": "not-a-thumbprint", "alg": "ML-DSA-87", "use": "sig"},
+                {"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "kid": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k", "alg": "EdDSA", "use": "sig"}
             ],
             "unrelated": true
         }))

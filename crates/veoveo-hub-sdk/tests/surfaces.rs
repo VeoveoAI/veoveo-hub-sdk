@@ -18,8 +18,9 @@ use veoveo_hub_sdk::{
         testing::{self, TestHub},
     },
     registration::{
-        Access, AppOrigin, AuthorizationDeclaration, ClientMetadata, PermissionDefinition,
-        RegistrationDeclaration, RouteAccess, ServerEndpoint, ServerPublicKey, ServerVersion,
+        Access, AppOrigin, AuthorizationDeclaration, ClientMetadata, ML_DSA_87_PUBLIC_KEY_LEN,
+        PermissionDefinition, RegistrationDeclaration, RouteAccess, ServerEndpoint,
+        ServerPublicKey, ServerVersion,
     },
     server_contract::{McpServerContract, McpServerSetup},
 };
@@ -187,7 +188,7 @@ fn the_routes_declare_their_surfaces_and_the_app_origin_requirement() {
     assert!(authorization.permission(&editor_permission()).is_some());
     // The registration carries both, and the Hub's checks admit them.
     let metadata = ClientMetadata::new(
-        ServerPublicKey::from_bytes([3; 32]),
+        ServerPublicKey::from_bytes(&[3; ML_DSA_87_PUBLIC_KEY_LEN]).unwrap(),
         registration(),
         authorization,
     )

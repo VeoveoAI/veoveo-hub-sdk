@@ -971,7 +971,7 @@ pub struct Shop {
 
 impl Shop {
     pub async fn start() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        veoveo_hub_sdk::tls::install().unwrap();
         let db = TestDb::new().await;
         // pgvector in `_extensions`, as the installation's bootstrap creates it.
         db.create_extensions(&["vector"]).await;

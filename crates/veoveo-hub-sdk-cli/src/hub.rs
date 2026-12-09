@@ -133,7 +133,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_absent_bearer_fails_before_contacting_the_hub() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        veoveo_hub_sdk::tls::install().unwrap();
         let variable = format!("VEOVEO_MISSING_{}", uuid::Uuid::new_v4().simple());
         let access = HubAccess {
             hub: Url::parse("http://127.0.0.1:1").unwrap(),

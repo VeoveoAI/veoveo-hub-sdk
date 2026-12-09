@@ -234,7 +234,7 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn new(fault: Fault) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install().unwrap();
         let (opened, receive) = mpsc::unbounded_channel();
         let (reads, read) = mpsc::unbounded_channel();
         let source = Source {

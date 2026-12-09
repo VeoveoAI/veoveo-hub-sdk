@@ -420,7 +420,7 @@ fn profile() -> HubProfileId {
 }
 
 fn access(fake: &Fake, grants: &GrantStore) -> HubAccess {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     HubAccess {
         hub: fake.base.clone(),
         connect: None,
@@ -441,7 +441,7 @@ fn request(fake: &Fake) -> SignIn {
 }
 
 fn browser() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -891,7 +891,7 @@ async fn logout_revokes_the_refresh_token_and_deletes_the_grant() {
 
 #[tokio::test]
 async fn a_missing_grant_names_login_before_contacting_the_hub() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     let scratch = Scratch::new();
     let access = HubAccess {
         hub: Url::parse("http://127.0.0.1:1").unwrap(),

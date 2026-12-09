@@ -399,7 +399,7 @@ async fn the_app_origin_reaches_no_other_route() {
 
 #[tokio::test]
 async fn the_test_mesh_registers_a_server_with_an_app_origin() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     let mut mesh = testing::TestMesh::bind().await;
     // The mesh registers the app origin its requirement implies, as the Hub's rules ask.
     let _calls = mesh.register(Domain::routes().authorization());

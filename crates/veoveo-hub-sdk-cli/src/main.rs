@@ -185,7 +185,7 @@ struct AskArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install()?;
     let cli = Cli::parse();
     cli.hub.admits(&cli.command)?;
     let json = cli.hub.json;

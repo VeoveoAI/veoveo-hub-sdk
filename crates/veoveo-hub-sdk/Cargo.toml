@@ -14,9 +14,12 @@ path = "src/lib.rs"
 default = ["server"]
 # Declarations and wire types only: no rmcp, async runtime, HTTP stack or database.
 contract = []
+# The TLS profile every Veoveo program installs first in `main`.
+tls = ["dep:rustls"]
 # Typed calls to servers through a Hub profile over MCP Streamable HTTP.
 client = [
     "contract",
+    "tls",
     "dep:futures",
     "dep:reqwest",
     "dep:rmcp",
@@ -100,6 +103,7 @@ pg_query = { workspace = true, optional = true }
 proc-macro2 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, features = ["blocking", "rustls-no-provider"] }
 rmcp = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 sse-stream = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 syn = { workspace = true, optional = true }
@@ -119,6 +123,7 @@ axum.workspace = true
 jsonschema.workspace = true
 pg_query.workspace = true
 proc-macro2.workspace = true
+rcgen.workspace = true
 rmcp = { workspace = true, features = ["client", "macros", "server", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 rustls.workspace = true
 syn.workspace = true

@@ -22,7 +22,7 @@ impl ServerHandler for StatelessServer {
 
 #[tokio::test]
 async fn discover_is_an_ordinary_stateless_json_exchange() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     let service = StreamableHttpService::new(
         || Ok(StatelessServer),
         veoveo_hub_sdk::stateless_session_manager(),

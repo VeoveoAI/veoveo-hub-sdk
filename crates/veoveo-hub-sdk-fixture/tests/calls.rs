@@ -42,7 +42,7 @@ fn relayed(answer: &Value) -> Result<Value, String> {
 
 /// A loopback mesh. reqwest is built without a TLS provider, as in every component.
 async fn bind() -> TestMesh {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     TestMesh::bind().await
 }
 

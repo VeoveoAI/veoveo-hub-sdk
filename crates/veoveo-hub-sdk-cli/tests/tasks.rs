@@ -149,7 +149,7 @@ async fn cli(origin: &str, arguments: &[&str]) -> (bool, Value) {
 
 #[tokio::test]
 async fn a_computer_follows_the_task_a_write_names_and_an_unknown_one_is_refused() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     let server = OneTask::default();
     let origin = hub(server.clone()).await;
 

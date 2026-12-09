@@ -10,7 +10,7 @@ use veoveo_hub_sdk_fixture::mcp::{self, ObservatoryMcp};
 use veoveo_types::ServerSlug;
 
 async fn mesh() -> testing::RunningMesh {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     let mut mesh = TestMesh::bind().await;
     mesh.register_server(
         ServerSlug::parse("observatory").unwrap(),

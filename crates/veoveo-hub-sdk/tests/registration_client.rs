@@ -267,7 +267,7 @@ async fn hub() -> (Shared, url::Url) {
 }
 
 fn http() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     reqwest::Client::new()
 }
 

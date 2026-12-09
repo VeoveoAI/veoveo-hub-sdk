@@ -19,6 +19,7 @@ crate documents and in its contract resource.
 | MCP Tasks, SEP-2663 | official `tasks/get`, `tasks/update`, and `tasks/cancel`, task status notifications through `subscriptions/listen`, opaque task IDs, and typed terminal payloads |
 | MCP multi-round requests, SEP-2322 | `input_required`, protected opaque `requestState`, and retry `inputResponses`; server-initiated elicitation is excluded |
 | MCP subscriptions | request-scoped `subscriptions/listen` with an authorized accepted filter; resource subscribe and unsubscribe are excluded |
+| TLS 1.3 | the architecture's [cryptography profile](https://github.com/VeoveoAI/veoveo-docs/blob/main/ARCHITECTURE.md#cryptography) through rustls 0.23.48 on AWS-LC: `TLS_AES_256_GCM_SHA384` with the groups `MLKEM1024`, the RFC 10024 hybrid `X25519MLKEM768`, and `secp384r1`, in that order; no TLS 1.2 suite ([TLS profile](#tls-profile)) |
 | rmcp 3.12.1 | the official Rust SDK, pinned to the `VeoveoAI/rust-sdk` fork's `veoveo/main` at `8aef998`, upstream `rmcp-v3.12.1`, for Task status subscriptions, typed HTTP rejections and quiet expected transport ends, as the fork's `VEOVEO_FORK.md` lists them, with default features off so each SDK feature enables only the rmcp features it uses; the pin's comment states the removal condition |
 | Requirement catalog `https://veoveo.ai/formats/hosted-mcp-requirements` | C01–C31 and C33 document architectural requirements; the catalog is generated from native types. No owner compliance status or runtime certification is recorded. |
 | JSON Schema 2020-12 | ordinary rmcp and Schemars generation with bounded references and composition; each published tool argument declares one `type`, an optional argument admits no `null`, and every subschema declares `type` wherever references, composition, `const` or `enum` restrict it; `Hosted` explains a refused call's arguments against the published schema with jsonschema 0.58.6 |
@@ -106,7 +107,8 @@ declaration consistency; ordinary implementation tests establish dynamic behavio
 | Feature | Contains | Excludes |
 |---|---|---|
 | `contract` | the forwarded identity types, registration and authorization declarations, the typed tool calls and resource reads a provider publishes, the token exchange wire types, the Hub's client-visible metadata, the document and contract declarations, the MCP audit vocabulary, the usage kinds and Task cost types, and the [knowledge](#knowledge) contract's types | rmcp, tokio, axum, reqwest and sqlx; `tests/contract_boundary.rs` fails when the resolved graph contains them |
-| `client` | `HubClient`: typed calls, Task handles and typed resource reads and waits through a Hub profile over MCP Streamable HTTP, with rmcp's client and Streamable HTTP client transport, and the knowledge contract's `Embedder` | rmcp's server, server transport and macros, axum, jsonwebtoken, OpenTelemetry, sqlx and core's Task runtime; `tests/contract_boundary.rs` fails when the resolved graph or rmcp's features contain them |
+| `tls` | the [TLS profile](#tls-profile), `tls::provider()` and `tls::install()` | everything else; it adds only rustls with AWS-LC |
+| `client` | `tls` plus `HubClient`: typed calls, Task handles and typed resource reads and waits through a Hub profile over MCP Streamable HTTP, with rmcp's client and Streamable HTTP client transport, and the knowledge contract's `Embedder` | rmcp's server, server transport and macros, axum, jsonwebtoken, OpenTelemetry, sqlx and core's Task runtime; `tests/contract_boundary.rs` fails when the resolved graph or rmcp's features contain them |
 | `client-credentials` | `client` plus `ClientCredentialsBearer`, a caller's own RFC 6749 client-credentials token for a profile, requested with an RFC 7523 assertion that core's OAuth client signs with the caller's key, and `caller_signer`, which reads an installation's caller key files | rmcp's server, server transport and macros, axum, OpenTelemetry, sqlx and core's Task runtime |
 | `server` (default) | hosting, the Streamable HTTP profile, forwarded-token verification, the registration client, calls to other servers for the current caller, MCP Apps, telemetry, the MCP Tasks adapter over core's durable Task runtime, [Task work](#task-work) with its provider event routes, and the usage ledger | |
 | `testing` | `server` plus the in-process Hub in `hosting::testing` for server tests and `TestMesh` for calls between servers, whose origin also delivers requests under a served server's mount to its public routes, as an ingress would, `testing::assert_sql_confined`, the check that a server's SQL names only its own schema, and `testing::knowledge`, the knowledge contract's test over a server's fixture | |
@@ -427,6 +429,30 @@ answers.
 
 Content digests establish integrity and provenance. They do not become a
 parallel public address.
+
+## TLS Profile
+
+Every Veoveo program calls `veoveo_hub_sdk::tls::install()` first in `main`, before it
+builds a client or a server. It installs the process's rustls provider: AWS-LC with the
+one suite `TLS_AES_256_GCM_SHA384` and the key-establishment groups `MLKEM1024`,
+`X25519MLKEM768` and `secp384r1`, in that order. The groups and the suite are the
+architecture's
+[cryptography profile](https://github.com/VeoveoAI/veoveo-docs/blob/main/ARCHITECTURE.md#cryptography).
+
+- **Versions.** The provider has no TLS 1.2 suite, so every configuration built from it
+  negotiates TLS 1.3 or nothing.
+- **Key exchange.** Two ends of the profile agree on ML-KEM-1024. A peer that has only
+  the RFC 10024 hybrid gets it. A peer with no ML-KEM gets P-384. X25519 and P-256 alone
+  are refused.
+- **Who follows it.** reqwest (`rustls-no-provider`), rmcp's client and tonic build their
+  configurations from it, so it reaches the SDK's own Hub client, registration and
+  telemetry.
+- **Installing.** Installing again is a no-op. Installing after another provider fails,
+  because a process's provider cannot be replaced.
+- **Who does not follow it.** sqlx builds its own AWS-LC configuration, so PostgreSQL
+  connections negotiate the hybrid.
+
+`tls::provider()` gives the same provider to code that builds a configuration by hand.
 
 ## Runtime Boundary
 

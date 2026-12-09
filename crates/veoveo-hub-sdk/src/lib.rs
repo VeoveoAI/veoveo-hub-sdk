@@ -26,6 +26,8 @@ pub mod jsonrpc_codes;
 pub mod knowledge;
 pub mod registration;
 pub mod skills;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod usage;
 
 extern crate self as veoveo_hub_sdk;

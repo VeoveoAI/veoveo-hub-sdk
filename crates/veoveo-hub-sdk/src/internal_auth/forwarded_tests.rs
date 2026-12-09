@@ -27,7 +27,7 @@ use crate::{ServerSlug, TokenIssuer};
 
 /// An HTTP client for loopback requests, with the process's rustls provider installed.
 pub(crate) fn http() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install().unwrap();
     reqwest::Client::new()
 }
 

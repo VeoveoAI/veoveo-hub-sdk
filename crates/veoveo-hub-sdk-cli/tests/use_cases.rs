@@ -38,7 +38,7 @@ fn env(name: &str) -> Option<String> {
 }
 
 async fn client(caller: &str) -> Result<HubClient> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     HubAccess {
         hub: Url::parse(
             &env("VEOVEO_CLI_HUB").unwrap_or_else(|| "http://vv-hub.internal:8080".to_owned()),

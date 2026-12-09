@@ -87,7 +87,7 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    veoveo_hub_sdk::tls::install().unwrap();
     let db = TestDb::new().await;
     let kiln = Kiln::start(SECRET).await;
     let furnace = Furnace::new(kiln.base().clone(), SECRET);

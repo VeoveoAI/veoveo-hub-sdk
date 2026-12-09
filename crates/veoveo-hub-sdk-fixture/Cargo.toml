@@ -64,7 +64,6 @@ veoveo-skills = { workspace = true, optional = true }
 veoveo-skills = { workspace = true, features = ["build"] }
 
 [dev-dependencies]
-rustls.workspace = true
 veoveo-store.workspace = true
 veoveo-fixtures = { workspace = true, features = ["store"] }
 veoveo-hub-sdk = { workspace = true, features = ["testing"] }

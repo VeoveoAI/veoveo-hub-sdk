@@ -297,7 +297,7 @@ pub(crate) async fn revoke(
 /// 43 characters, as RFC 7636 §4.1 recommends for a verifier.
 pub(crate) fn random_value() -> Result<String> {
     let mut bytes = [0_u8; 32];
-    rustls::crypto::ring::default_provider()
+    veoveo_hub_sdk::tls::provider()
         .secure_random
         .fill(&mut bytes)
         .map_err(|_| anyhow!("the secure random source failed"))?;
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn random_values_are_verifier_shaped_and_distinct() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        veoveo_hub_sdk::tls::install().unwrap();
         let first = random_value().unwrap();
         assert_eq!(first.len(), 43);
         assert!(

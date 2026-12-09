@@ -1057,7 +1057,8 @@ task and names the skill it follows.
   digests hold. One set per server: every runner of a linked server serves the same
   skills. `skill://veoveo/` is the Hub's own and no server's; `ServerSkills` refuses it.
 - **Protocol.** Setup declares the skills extension, without `directoryRead`, exactly
-  when the server embeds a skill. `Hosted` answers `skills/list` with every skill in one
+  when the server embeds a skill or binds a caller-scoped skill provider. For embedded skills,
+  `Hosted` answers `skills/list` with every skill in one
   page, `skills/get` with one skill or `-32602`, and `resources/read` of a skill file with
   its text, `text/markdown` for `.md`, or its bytes in base64 when they are not UTF-8,
   before any domain code; a missing file of the server's skills is not found.
@@ -1072,6 +1073,25 @@ task and names the skill it follows.
 - **Text.** Skill text names tools as callers see them through the Hub,
   `{slug}__{tool}`, and resources by the addresses callers read; the Hub cannot rewrite
   skill bytes without breaking their digests.
+
+A server with private or changing skill sources binds `RoutesBuilder::scoped_skills`
+with a read policy, a caller-authorized manifest enumeration, and a
+caller-authorized exact skill loader. The request context belongs to the caller.
+The provider checks its own source or object grants on every enumeration and load.
+It can list a subset of what it knows how to load by exact address. The binding
+declares the sole native `skill://{slug}/~package/{package}/{name}/{+path}` template under the existing
+authorization protocol. The SDK validates skill files with core's in-memory loader,
+and serves complete SEP-2640 manifests with the size and digest of every file.
+The domain does not create its own registration entries from caller data.
+The package key is one typed, provider-owned segment. The authored skill name
+and its verbatim frontmatter stay the same, and two packages may use the same
+name. Embedded skills retain their addresses and document policy.
+
+When scoped skills are present, listings are private with a zero TTL and each page
+reruns the authorized enumeration. Exact skill and file reads reload using current
+authority. The loader receives the admitted skill name, and the SDK serves only
+the requested package, name and file from that skill. Scope and content decisions are
+independent. A file's digest identifies the bytes without granting access.
 
 ## Knowledge
 

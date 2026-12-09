@@ -217,7 +217,7 @@ impl<C: McpServerContract> McpServerSetup<C> {
         }
         // The skills extension is declared exactly when the server embeds a skill, without
         // `resources/directory/read`: every manifest is complete.
-        if skills.is_empty() {
+        if skills.is_empty() && C::Server::routes().scoped_skills().is_none() {
             extensions.remove(rmcp::model::SKILLS_EXTENSION_ID);
         } else {
             extensions.insert(

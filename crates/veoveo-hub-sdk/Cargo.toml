@@ -36,6 +36,7 @@ client-credentials = ["client", "dep:veoveo-oauth"]
 # the current caller.
 server = [
     "client",
+    "veoveo-skills/load",
     "rmcp/server",
     "rmcp/schemars",
     "rmcp/transport-streamable-http-server",

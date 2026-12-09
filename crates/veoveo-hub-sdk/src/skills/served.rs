@@ -110,6 +110,8 @@ impl ServerSkills {
     /// `skills/list`: every skill, in one page.
     pub fn list(&self) -> ListSkillsResult {
         ListSkillsResult::with_all_items(self.skills.clone())
+            .with_ttl_ms(crate::PRIVATE_CATALOG_TTL_MS)
+            .with_cache_scope(rmcp::model::CacheScope::Private)
     }
 
     /// `skills/get`: the skill whose `SKILL.md` is at `uri`, or `-32602` when this server

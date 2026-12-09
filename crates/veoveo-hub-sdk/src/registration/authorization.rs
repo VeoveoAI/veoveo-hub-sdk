@@ -206,7 +206,9 @@ impl AuthorizationDeclaration {
             }
         }
         for template in requirements.resource_templates.keys() {
-            if !owns_uri(server, uri_scheme, template.as_str()) {
+            if !owns_uri(server, uri_scheme, template.as_str())
+                && crate::skills::scoped_template_owner(template).as_ref() != Some(server)
+            {
                 return Err(DeclarationError::ResourceOutsideScheme {
                     uri: template.as_str().to_owned(),
                 });

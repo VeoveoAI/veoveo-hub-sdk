@@ -283,6 +283,18 @@ impl<D: DomainServer, T: TaskSupport> ServerHandler for Hosted<D, T> {
             let _ = address;
             D::routes().authorize_documents(&context)?;
         }
+        if let Some(scoped) = D::routes().scoped_skills()
+            && let Ok(uri) = crate::skills::SkillUri::parse(&request.uri)
+            && scoped.owns(&uri)
+        {
+            if request.request_state.is_some() || request.input_responses.is_some() {
+                return Err(ErrorData::invalid_params(
+                    "skill reads do not accept continuation state",
+                    None,
+                ));
+            }
+            return scoped.read(self.domain.clone(), uri, context).await;
+        }
         if Self::setup().skills().addresses(&request.uri) {
             hub_identity(&context)?;
             D::routes().authorize_documents(&context)?;
@@ -303,12 +315,29 @@ impl<D: DomainServer, T: TaskSupport> ServerHandler for Hosted<D, T> {
 
     async fn list_skills(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListSkillsResult, ErrorData> {
         hub_identity(&context)?;
-        D::routes().authorize_documents(&context)?;
-        Ok(Self::setup().skills().list())
+        let embedded = Self::setup().skills();
+        let Some(scoped) = D::routes().scoped_skills() else {
+            D::routes().authorize_documents(&context)?;
+            return Ok(embedded.list());
+        };
+        let mut skills = if D::routes().authorize_documents(&context).is_ok() {
+            embedded.skills().to_vec()
+        } else {
+            Vec::new()
+        };
+        skills.extend(scoped.list(self.domain.clone(), context).await?);
+        let page = super::Listing::all(skills)
+            .no_store()
+            .serve(request.as_ref(), |skill| skill.uri.clone())?;
+        let mut result = ListSkillsResult::with_all_items(page.items)
+            .with_ttl_ms(page.ttl_ms)
+            .with_cache_scope(page.cache_scope);
+        result.next_cursor = page.next_cursor;
+        Ok(result)
     }
 
     async fn get_skill(
@@ -317,6 +346,17 @@ impl<D: DomainServer, T: TaskSupport> ServerHandler for Hosted<D, T> {
         context: RequestContext<RoleServer>,
     ) -> Result<GetSkillResult, ErrorData> {
         hub_identity(&context)?;
+        if let Some(scoped) = D::routes().scoped_skills()
+            && let Ok(uri) = crate::skills::SkillUri::parse(&request.uri)
+            && uri.is_skill_md()
+            && scoped.owns(&uri)
+        {
+            return Ok(
+                GetSkillResult::new(scoped.get(self.domain.clone(), uri, context).await?)
+                    .with_ttl_ms(0)
+                    .with_cache_scope(rmcp::model::CacheScope::Private),
+            );
+        }
         D::routes().authorize_documents(&context)?;
         Self::setup().skills().get(&request.uri)
     }

@@ -10,8 +10,16 @@
 //! no server holds.
 use std::fmt;
 
-use veoveo_types::{ResourceAddress, ResourceUri, ResourceUriParts, ServerSlug};
+use veoveo_types::{
+    ResourceAddress, ResourceTemplateUri, ResourceUri, ResourceUriParts, ServerSlug,
+};
 
+#[cfg(feature = "server")]
+mod scoped;
+#[cfg(feature = "server")]
+pub(crate) use scoped::ScopedSkills;
+#[cfg(feature = "server")]
+pub use scoped::{ScopedSkill, ScopedSkillManifest};
 #[cfg(feature = "server")]
 mod served;
 #[cfg(feature = "server")]
@@ -24,21 +32,64 @@ pub const HUB_AUTHORITY: &str = "veoveo";
 /// The file that names a skill.
 pub const SKILL_MD: &str = "SKILL.md";
 
-/// A skill file's address, `skill://{authority}/{name}/{path}` in canonical form: the
-/// authority a server's slug or [`HUB_AUTHORITY`], a skill name of the Agent Skills
-/// format, and a path in the skill of one or more nonempty segments, none `.` or `..`,
-/// without query or fragment.
+const PACKAGE_PREFIX: &str = "~package";
+const SCOPED_PATH: &str = "/~package/{package}/{name}/{+path}";
+
+/// The native route template for caller-scoped skill files.
+pub fn scoped_template(server: &ServerSlug) -> ResourceTemplateUri {
+    ResourceTemplateUri::new(format!("{SCHEME}://{server}{SCOPED_PATH}"))
+        .expect("canonical scoped skill template")
+}
+
+/// The owner of an exact native scoped skill template.
+pub fn scoped_template_owner(template: &ResourceTemplateUri) -> Option<ServerSlug> {
+    let owner = template
+        .as_str()
+        .strip_prefix("skill://")?
+        .strip_suffix(SCOPED_PATH)?;
+    let server = ServerSlug::parse(owner).ok()?;
+    (server.as_str() != HUB_AUTHORITY).then_some(server)
+}
+
+/// A provider-owned package key, in one URI segment. Its meaning belongs to the
+/// provider. It may identify a native source and revision without exposing a URL.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SkillPackageId(String);
+
+impl SkillPackageId {
+    pub fn parse(value: &str) -> Result<Self, SkillUriError> {
+        if value.is_empty()
+            || value.len() > 512
+            || matches!(value, "." | "..")
+            || !value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            })
+        {
+            return Err(SkillUriError("invalid skill package key"));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A skill file's address. Embedded files use `skill://{authority}/{name}/{path}`.
+/// Package skills use `skill://{slug}/~package/{package}/{name}/{path}`, preserving
+/// the authored Agent Skills name as the parent of `SKILL.md`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SkillUri {
     uri: ResourceUri,
     authority: String,
+    package: Option<SkillPackageId>,
     name: String,
     path: String,
 }
 
 /// Why a value is not a skill file's address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a skill file's address is skill://{{slug}}/{{name}}/{{path}} in canonical form: {0}")]
+#[error("invalid canonical skill URI: {0}")]
 pub struct SkillUriError(&'static str);
 
 impl SkillUri {
@@ -56,11 +107,21 @@ impl SkillUri {
             return Err(SkillUriError("a skill file's address carries no query"));
         }
         let segments: Vec<_> = parts.path_segments().collect();
-        let Some((name, path)) = segments.split_first() else {
+        let (package, skill_segments) = if let [prefix, package, rest @ ..] = segments.as_slice()
+            && prefix == PACKAGE_PREFIX
+        {
+            if authority == HUB_AUTHORITY {
+                return Err(SkillUriError("package skills belong to registered servers"));
+            }
+            (Some(SkillPackageId::parse(package)?), rest)
+        } else {
+            (None, segments.as_slice())
+        };
+        let Some((name, path)) = skill_segments.split_first() else {
             return Err(SkillUriError("the path names a skill and a file in it"));
         };
         if !veoveo_skills::valid_skill_name(name) {
-            return Err(SkillUriError("the first segment is a skill name"));
+            return Err(SkillUriError("invalid Agent Skills name"));
         }
         if path.is_empty()
             || path
@@ -75,6 +136,7 @@ impl SkillUri {
         Ok(Self {
             uri,
             authority: authority.to_owned(),
+            package,
             name: name.to_string(),
             path: path.join("/"),
         })
@@ -82,7 +144,28 @@ impl SkillUri {
 
     /// The address of `path` in skill `name` of server `server`.
     pub fn of(server: &ServerSlug, name: &str, path: &str) -> Result<Self, SkillUriError> {
+        if !veoveo_skills::valid_skill_name(name) {
+            return Err(SkillUriError("invalid Agent Skills name"));
+        }
         Self::parse(&format!("{SCHEME}://{server}/{name}/{path}"))
+    }
+
+    /// The address of an authored skill and file within a package.
+    pub fn of_package(
+        server: &ServerSlug,
+        package: &SkillPackageId,
+        name: &str,
+        path: &str,
+    ) -> Result<Self, SkillUriError> {
+        Self::parse(&format!(
+            "{SCHEME}://{server}/{PACKAGE_PREFIX}/{}/{name}/{path}",
+            package.as_str()
+        ))
+    }
+
+    /// The scoped package key, when this is a package skill.
+    pub fn package(&self) -> Option<&SkillPackageId> {
+        self.package.as_ref()
     }
 
     /// The server whose skill this is, or `None` for the Hub's own.

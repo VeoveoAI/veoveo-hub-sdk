@@ -353,6 +353,10 @@ impl<D: DomainServer> Routes<D> {
         route.policy.check(&context)?;
         (route.invoke)(domain, request, context).await
     }
+    pub(crate) fn scoped_skills(&self) -> Option<&crate::skills::ScopedSkills<D>> {
+        self.inner.scoped_skills.as_ref()
+    }
+
     pub(crate) fn has_tasks(&self) -> bool {
         self.inner.starts_tasks || self.inner.tools.values().any(|route| route.task)
     }
@@ -496,6 +500,7 @@ pub struct RoutesBuilder<D: DomainServer> {
     prompts: BTreeMap<String, PromptRoute<D>>,
     resources: Vec<ResourceRoute<D>>,
     documents: RoutePolicy,
+    scoped_skills: Option<crate::skills::ScopedSkills<D>>,
     uses: Vec<PermissionName>,
     calls_hub: bool,
     starts_tasks: bool,
@@ -515,6 +520,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             prompts: BTreeMap::new(),
             resources: vec![],
             documents,
+            scoped_skills: None,
             uses: vec![],
             calls_hub: false,
             starts_tasks: false,
@@ -572,7 +578,8 @@ impl<D: DomainServer> RoutesBuilder<D> {
             .chain(self.tools.values().map(|route| &route.policy))
             .chain(self.prompts.values().map(|route| &route.policy))
             .chain(self.resources.iter().map(|route| &route.policy))
-            .chain(self.app_origin.iter());
+            .chain(self.app_origin.iter())
+            .chain(self.scoped_skills.iter().map(|route| &route.policy));
         let mut permissions = BTreeMap::new();
         for policy in policies {
             if let RoutePolicy::Permission(permission) = policy
@@ -630,6 +637,27 @@ impl<D: DomainServer> RoutesBuilder<D> {
         self.uses.push(permission);
         self
     }
+    /// Bind caller-scoped SEP-2640 skills. The list hook returns authorized manifests,
+    /// and the exact loader checks fresh source grants for every get or file read.
+    /// The SDK owns the template, address checks, paging, and cache lifetime.
+    pub fn scoped_skills<L, LF, G, GF>(mut self, policy: RoutePolicy, list: L, load: G) -> Self
+    where
+        L: Fn(D, RequestContext<RoleServer>) -> LF + Send + Sync + 'static,
+        LF: Future<Output = Result<Vec<crate::skills::ScopedSkillManifest>, ErrorData>>
+            + Send
+            + 'static,
+        G: Fn(D, crate::skills::SkillUri, RequestContext<RoleServer>) -> GF + Send + Sync + 'static,
+        GF: Future<Output = Result<Option<crate::skills::ScopedSkill>, ErrorData>> + Send + 'static,
+    {
+        assert!(
+            self.scoped_skills.is_none(),
+            "duplicate scoped skills route"
+        );
+        let server = crate::server_contract::provider_slug::<D::Contract>();
+        self.scoped_skills = Some(crate::skills::ScopedSkills::new(server, policy, list, load));
+        self
+    }
+
     /// Declare that the handlers call the Hub's own routes for their caller, with the
     /// bearer [`HubClient::hub_bearer`](crate::client::HubClient::hub_bearer) returns.
     /// The server then registers the token exchange grant.
@@ -907,6 +935,14 @@ impl<D: DomainServer> RoutesBuilder<D> {
                 veoveo_types::ResourceUri::new(uri).expect("a skill file's address"),
                 self.documents.access(),
             );
+        }
+        if let Some(route) = &self.scoped_skills {
+            let server = crate::server_contract::provider_slug::<D::Contract>();
+            let prior = requirements.resource_templates.insert(
+                crate::skills::scoped_template(&server),
+                route.policy.access(),
+            );
+            assert!(prior.is_none(), "scoped skills own their resource template");
         }
         requirements.app_origin = self.app_origin.as_ref().map(RoutePolicy::access);
         crate::registration::AuthorizationDeclaration {

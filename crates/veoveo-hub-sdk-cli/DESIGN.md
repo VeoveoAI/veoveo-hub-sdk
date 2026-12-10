@@ -13,7 +13,7 @@ tests drive the same modules against a running installation.
 
 | Standard or protocol | Supported profile |
 |---|---|
-| Model Context Protocol | version `2026-07-28` with the Discover lifecycle, through the SDK's `HubClient`; `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` read every page within the SDK catalog's bounds; `skills/list` and `skills/get` of the MCP Skills extension; `resources/read` and `tools/call`; a Task-backed call waits for the Task's status through `subscriptions/listen`; `tasks/get` and `tasks/cancel` of a Task by its identifier; the client answers no `input_required`, elicitation or sampling request |
+| Model Context Protocol | version `2026-07-28` with the Discover lifecycle, through the SDK's `HubClient`; `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` and `skills/list` read every page within the SDK catalog's bounds; `skills/get` of the MCP Skills extension; `resources/read` and `tools/call`; a Task-backed call waits for the Task's status through `subscriptions/listen`; `tasks/get` and `tasks/cancel` of a Task by its identifier; the client answers no `input_required`, elicitation or sampling request |
 | MCP Streamable HTTP | the rmcp 3.12.1 client transport, from the `VeoveoAI/rust-sdk` fork the workspace pins, with the caller's access token as a Bearer credential |
 | OAuth 2.0 client credentials, RFC 6749 section 4.4 | the SDK's `ClientCredentialsBearer`: the caller's token for the profile's MCP endpoint, requested with `resource`, RFC 8707, set to that endpoint and the configured scope |
 | Protected resource metadata, RFC 9728, and authorization server metadata, RFC 8414 | the bearer finds the authorization server in the profile endpoint's metadata and the token endpoint in that server's metadata; `login` also reads the authorization and revocation endpoints and requires `S256` in `code_challenge_methods_supported` |
@@ -113,9 +113,12 @@ grant's own (see [Sign-In And Stored Grant](#sign-in-and-stored-grant)). Every r
 current token, and the bearer requests a new one once a third of the token's lifetime
 remains or the Hub stops admitting it. Calls by tool name use a connection per
 server the name namespaces; listings, reads and Task reads and cancellations by
-identifier use one connection for the caller's profile-wide requests. A listing that misses a server's surface still prints what the
-Hub returned and names each missing surface on standard error. Token and assertion
-values never reach output or `Debug` formatting.
+identifier use one connection for the caller's profile-wide requests. Catalog listings,
+including `skills`, print the entries the Hub returned and report its authorized
+server-level discovery failures on standard error, even when they arrive on a later
+page. `skills --json` keeps its array of entries on standard output. Grant-based
+omissions are silent. Token and assertion values never reach
+output or `Debug` formatting.
 
 ## Sign-In And Stored Grant
 

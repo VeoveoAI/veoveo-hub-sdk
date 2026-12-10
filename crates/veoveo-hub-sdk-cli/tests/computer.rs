@@ -9,6 +9,19 @@ use axum::{
     extract::{Request, State},
     http::{StatusCode, header},
 };
+use rmcp::{
+    ServerHandler,
+    model::{
+        ErrorData, ListSkillsResult, MetaObject, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig, Skill, SkillFrontmatter, SkillResource, SkillResources,
+    },
+    service::{RequestContext, RoleServer},
+    transport::streamable_http_server::StreamableHttpService,
+};
+use veoveo_hub_sdk::hub::{
+    HUB_META_KEY, HubDiscovery, HubDiscoveryFailure, HubDiscoveryFailureCode, HubDiscoverySurface,
+    HubMeta,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
@@ -100,4 +113,101 @@ async fn login_logout_and_ask_say_they_do_not_apply_and_contact_nothing() {
         );
     }
     assert_eq!(*ledger.lock().unwrap(), Vec::<Seen>::new());
+}
+
+#[derive(Clone)]
+struct SkillsCatalog {
+    provider_unavailable: bool,
+}
+
+fn visible_skill(name: &str) -> Skill {
+    let uri = format!("skill://guides/{name}/SKILL.md");
+    Skill::new(
+        &uri,
+        SkillFrontmatter::new(name, "A caller-visible guide."),
+        SkillResources::Files(vec![SkillResource::from_bytes(&uri, b"guide")]),
+    )
+}
+
+impl ServerHandler for SkillsCatalog {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_resources()
+                .enable_skills()
+                .build(),
+        )
+    }
+
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        Ok(match request.and_then(|params| params.cursor).as_deref() {
+            None => {
+                let mut page = ListSkillsResult::with_all_items(vec![visible_skill("intro")]);
+                page.next_cursor = Some("filtered".into());
+                page
+            }
+            Some("filtered") => {
+                // This page has no caller-visible skill. A grant-based omission is silent.
+                let mut page = ListSkillsResult::with_all_items(Vec::new());
+                page.next_cursor = Some("last".into());
+                if self.provider_unavailable {
+                    let mut meta = MetaObject::new();
+                    let failure = HubDiscoveryFailure {
+                        server: "library".parse().unwrap(),
+                        surface: HubDiscoverySurface::Skills,
+                        code: HubDiscoveryFailureCode::UpstreamUnavailable,
+                    };
+                    meta.0.insert(
+                        HUB_META_KEY.into(),
+                        serde_json::to_value(HubMeta {
+                            discovery: HubDiscovery::new([failure]),
+                        })
+                        .unwrap(),
+                    );
+                    page.meta = Some(meta);
+                }
+                page
+            }
+            Some("last") => ListSkillsResult::with_all_items(vec![visible_skill("reference")]),
+            Some(_) => return Err(ErrorData::invalid_params("unexpected Skills cursor", None)),
+        })
+    }
+}
+
+#[tokio::test]
+async fn skills_reports_a_later_page_failure_and_keeps_grant_omissions_silent() {
+    for provider_unavailable in [true, false] {
+        let service = StreamableHttpService::new(
+            move || {
+                Ok(SkillsCatalog {
+                    provider_unavailable,
+                })
+            },
+            veoveo_hub_sdk::stateless_session_manager(),
+            veoveo_hub_sdk::canonical_streamable_http_server_config(),
+        );
+        let app = Router::new().nest_service("/mcp/computer", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let output = in_a_computer(&origin, &["--json", "skills"])
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let skills: Vec<Skill> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(skills, [visible_skill("intro"), visible_skill("reference")]);
+        let warning = if provider_unavailable {
+            "the Hub could not list the Skills of `library`: UpstreamUnavailable\n"
+        } else {
+            ""
+        };
+        assert_eq!(stderr, warning);
+    }
 }

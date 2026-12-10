@@ -1,5 +1,5 @@
 //! Complete catalog listings: every page of `tools/list`, `resources/list`,
-//! `resources/templates/list` or `prompts/list`, within fixed bounds, with the
+//! `resources/templates/list`, `prompts/list` or `skills/list`, within fixed bounds, with the
 //! discovery failures the Hub reported on any page.
 
 use std::{collections::BTreeSet, future::Future, time::Duration};
@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 use futures::future::BoxFuture;
 use rmcp::{
     RoleClient,
-    model::{MetaObject, PaginatedRequestParams, Prompt, Resource, ResourceTemplate, Tool},
+    model::{MetaObject, PaginatedRequestParams, Prompt, Resource, ResourceTemplate, Skill, Tool},
     service::{Peer, ServiceError},
 };
 
@@ -29,7 +29,7 @@ pub struct CatalogListing<T> {
 }
 
 impl<T> CatalogListing<T> {
-    /// Whether every registered server answered.
+    /// Whether the Hub reported zero discovery failures.
     pub fn is_complete(&self) -> bool {
         self.discovery.is_empty()
     }
@@ -160,6 +160,16 @@ pub fn prompts(
     Box::pin(collect("prompts/list", move |cursor| async move {
         let listed = peer.list_prompts(page(cursor)).await?;
         Ok((listed.prompts, listed.next_cursor, listed.meta))
+    }))
+}
+
+/// Every skill `peer` lists, with the Hub's discovery failures from all pages.
+pub fn skills(
+    peer: &Peer<RoleClient>,
+) -> BoxFuture<'_, Result<CatalogListing<Skill>, CatalogError>> {
+    Box::pin(collect("skills/list", move |cursor| async move {
+        let listed = peer.list_skills(page(cursor)).await?;
+        Ok((listed.skills, listed.next_cursor, listed.meta))
     }))
 }
 

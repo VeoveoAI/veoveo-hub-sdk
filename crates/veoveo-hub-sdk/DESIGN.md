@@ -800,9 +800,10 @@ remains. Such a client also calls without a provider contract:
 with JSON arguments, waits
 for its Task like a typed call and resolves with the tool result, error results
 included. `read_resource` reads an address, and `tools`, `resources`,
-`resource_templates` and `prompts` list the profile's complete catalog through
+`resource_templates`, `prompts` and `skills_listing` list the profile's catalog through
 `client::catalog`, which follows at most 1,024 pages and 16,384 items within 30 seconds
-and reports the discovery failures the Hub attached to any page. These profile-wide
+and reports the discovery failures the Hub attached to any page. The catalog retry
+for a refused bearer applies to Skills too. These profile-wide
 requests carry the caller's own bearer, which a server's calls for its caller do not
 have. `read_resource_from(provider, uri)` reads one provider's resource by its address
 with that provider's bearer instead, so a server's calls for its caller, a Task's
@@ -1067,9 +1068,12 @@ task and names the skill it follows.
   resource requirement of the registration under that policy, so the Hub can offer a
   skill only to a caller who may read all of its files, and registration admits
   requirements on `skill://` only under the server's own slug.
-- **Clients.** `HubClient::skills` lists the skills a caller sees and `HubClient::skill`
-  gets one; `HubClient::read_resource` reads a file. The CLI's `skills` and `skill <uri>`
-  do the same.
+- **Clients.** `HubClient::skills_listing` returns the caller-visible entries and the
+  authorized server-level failures reported across all pages. `HubClient::skills`
+  returns just those entries for callers that only need the items. Grant-based
+  omissions are silent. `HubClient::skill` gets one skill and
+  `HubClient::read_resource` reads a file. The CLI's `skills` prints the entries and
+  reports any discovery failures on standard error.
 - **Text.** Skill text names tools as callers see them through the Hub,
   `{slug}__{tool}`, and resources by the addresses callers read; the Hub cannot rewrite
   skill bytes without breaking their digests.

@@ -310,6 +310,7 @@ struct ToolRoute<D> {
     policy: RoutePolicy,
     invoke: ToolHandler<D>,
     task: bool,
+    resource_meta: BTreeMap<String, (veoveo_types::ResourceUri, RoutePolicy)>,
 }
 struct PromptRoute<D> {
     descriptor: Prompt,
@@ -773,6 +774,53 @@ impl<D: DomainServer> RoutesBuilder<D> {
         self.descriptions = Some(descriptions);
         self
     }
+
+    /// Add a namespaced metadata link to a fixed resource already declared by
+    /// this tool's provider. Discovery shows the link only to a caller who is
+    /// admitted to both entries.
+    pub fn tool_resource_meta<T, R>(mut self, extension: &str, read: R) -> Self
+    where
+        T: ToolCall<Provider = <D::Contract as McpServerContract>::Provider>,
+        R: ResourceRead<Provider = <D::Contract as McpServerContract>::Provider>,
+    {
+        assert!(
+            crate::tool_resource_links::valid_extension_key(extension),
+            "invalid tool metadata extension key"
+        );
+        let uri = read.uri().expect("typed metadata resource address");
+        assert_eq!(
+            uri.components()
+                .expect("typed metadata resource address")
+                .scheme(),
+            D::Contract::scheme().as_str(),
+            "tool metadata links stay in the provider's scheme"
+        );
+        let policy = self
+            .resources
+            .iter()
+            .find(|route| {
+                route
+                    .fixed
+                    .as_ref()
+                    .is_some_and(|resource| resource.address() == &uri)
+            })
+            .expect("tool metadata links require a declared fixed resource")
+            .policy
+            .clone();
+        let route = self
+            .tools
+            .get_mut(T::TOOL)
+            .expect("tool metadata links require a declared tool");
+        assert!(
+            route
+                .resource_meta
+                .insert(extension.to_owned(), (uri, policy))
+                .is_none(),
+            "a tool links one resource per metadata extension"
+        );
+        self
+    }
+
     /// A tool's descriptor with its current description.
     fn current(&self, descriptor: &Tool) -> Tool {
         let mut descriptor = descriptor.clone();
@@ -1031,6 +1079,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task,
+                        resource_meta: BTreeMap::new(),
                     }
                 )
                 .is_none(),
@@ -1085,6 +1134,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task: false,
+                        resource_meta: BTreeMap::new(),
                     }
                 )
                 .is_none(),
@@ -1136,6 +1186,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task: false,
+                        resource_meta: BTreeMap::new(),
                     }
                 )
                 .is_none(),
@@ -1339,10 +1390,36 @@ impl<D: DomainServer> RoutesBuilder<D> {
             .collect()
     }
     pub(crate) fn list_tools(&self, context: &RequestContext<RoleServer>) -> Vec<Tool> {
+        use crate::tool_resource_links::{
+            TOOL_RESOURCE_LINKS_META, ToolResourceLink, ToolResourceLinks,
+        };
         self.tools
             .values()
             .filter(|route| route.policy.check(context).is_ok())
-            .map(|route| self.current(&route.descriptor))
+            .map(|route| {
+                let mut tool = self.current(&route.descriptor);
+                let mut extensions = Vec::new();
+                for (extension, (uri, policy)) in &route.resource_meta {
+                    if policy.check(context).is_ok() {
+                        tool.meta.get_or_insert_with(MetaObject::new).insert(
+                            extension.clone(),
+                            serde_json::to_value(ToolResourceLink {
+                                resource_uri: uri.clone(),
+                            })
+                            .expect("typed resource link serializes"),
+                        );
+                        extensions.push(extension.clone());
+                    }
+                }
+                if !extensions.is_empty() {
+                    tool.meta.get_or_insert_with(MetaObject::new).insert(
+                        TOOL_RESOURCE_LINKS_META.to_owned(),
+                        serde_json::to_value(ToolResourceLinks { extensions })
+                            .expect("typed resource marker serializes"),
+                    );
+                }
+                tool
+            })
             .collect()
     }
     pub(crate) fn get_tool(&self, name: &str) -> Option<Tool> {

@@ -16,13 +16,16 @@ use veoveo_hub_sdk::{
     calls::ProviderContract,
     docs::ServerDocs,
     hosting::{
-        AppBuilder, DomainServer, Hosted, RoutePolicy, Routes,
+        AppBuilder, DomainServer, Hosted, ReadCache, ResourceBuilder, RoutePolicy, Routes,
         testing::{self, TestHub},
     },
     registration::{Access, PermissionDefinition, RouteAccess},
     server_contract::{McpServerContract, McpServerSetup},
 };
-use veoveo_types::{PermissionName, ResourceScheme, ResourceUri, ServerSlug};
+use veoveo_types::{
+    PermissionName, ResourceProfile, ResourceProfileSpec, ResourceRouteError, ResourceScheme,
+    ResourceUri, ServerSlug,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, veoveo_types::Vocabulary)]
 #[vocabulary(scope)]
@@ -32,13 +35,18 @@ enum Scope {}
 enum Permission {
     #[vocabulary(rename = "viewer.read")]
     Read,
+    #[vocabulary(rename = "viewer.start")]
+    Start,
 }
 impl PermissionDefinition for Permission {
     fn resource(self) -> &'static str {
         "viewer.board"
     }
     fn access(self) -> Access {
-        Access::Read
+        match self {
+            Self::Read => Access::Read,
+            Self::Start => Access::Write,
+        }
     }
 }
 fn read() -> RoutePolicy {
@@ -64,6 +72,29 @@ struct Convert {}
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[veoveo_hub_sdk::tool(provider=Viewer,output=Shown,name="administer")]
 struct Administer {}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[veoveo_hub_sdk::tool(provider=Viewer,output=Shown,name="start",task=true)]
+struct Start {}
+
+#[veoveo_types::resource_address(routes(ContextAddresses), schema = derived, wire, parse = borrowed, display)]
+enum ContextAddress {
+    #[resource(template = "viewer://bindings/context")]
+    Context,
+}
+
+struct ContextAddresses;
+impl ResourceProfile for ContextAddresses {
+    type Error = ResourceRouteError;
+    const PROFILE: ResourceProfileSpec<Self::Error> = ResourceProfileSpec {
+        route_error: |_, error| error,
+    };
+}
+
+#[derive(Clone)]
+#[veoveo_hub_sdk::resource_read(provider = Viewer, address_type = ContextAddress, content = Shown,
+    address = ContextAddress::Context)]
+struct ReadContext;
 #[derive(
     serde::Serialize, serde::Deserialize, schemars::JsonSchema, veoveo_hub_sdk::SingleOutput,
 )]
@@ -191,6 +222,35 @@ fixture!(with_app, || {
         .build()
 });
 fixture!(without_app, || tools::<Domain>().build());
+fixture!(with_metadata, || {
+    tools::<Domain>()
+        .task::<Start, _, _>(
+            "Start the board",
+            RoutePolicy::permission(Permission::Start).unwrap(),
+            |_, _, _| async { Ok(Shown { shown: true }) },
+        )
+        .singleton(
+            ReadContext,
+            ResourceBuilder::new("Board context")
+                .reader(|_: Domain, _, _| async { Ok(Shown { shown: true }) })
+                .policy(read())
+                .cache(ReadCache::Private),
+        )
+        .tool_resource_meta::<Show, _>("ai.veoveo/board-context", ReadContext)
+        .tool_resource_meta::<Show, _>("org.school.lab/Course.context_v1", ReadContext)
+        .tool_resource_meta::<Start, _>("ai.veoveo/board-context", ReadContext)
+        .app(
+            AppBuilder::new(board(), "board")
+                .policy(read())
+                .reader(|_, _| async { Ok(HTML.clone()) }),
+        )
+        .app_tools(
+            &board(),
+            &["show", "start"],
+            &[UiVisibility::Model, UiVisibility::App],
+        )
+        .build()
+});
 
 fn listed<'a>(list: &'a Value, member: &str, key: &str, value: &str) -> Option<&'a Value> {
     list["result"][member]
@@ -265,6 +325,53 @@ async fn linked_tools_carry_the_app_link_and_unlinked_tools_none() {
     let plain = without_app::hub().rpc("tools/list", json!({})).await;
     for tool in plain["result"]["tools"].as_array().unwrap() {
         assert!(tool.get("_meta").is_none(), "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn fixed_resource_links_follow_both_policies_and_keep_the_app_metadata() {
+    use veoveo_hub_sdk::tool_resource_links::TOOL_RESOURCE_LINKS_META;
+    let start = PermissionName::parse("viewer.start").unwrap();
+    let hub = with_metadata::hub();
+    let both = hub.granting([read_permission(), start.clone()]);
+    let listed_tools = both.rpc("tools/list", json!({})).await;
+    let extension = "ai.veoveo/board-context";
+    let uri = "viewer://bindings/context";
+    for name in ["show", "start"] {
+        let tool = listed(&listed_tools, "tools", "name", name).unwrap();
+        assert_eq!(tool["_meta"][UI_META_KEY]["resourceUri"], BOARD);
+        assert_eq!(tool["_meta"][extension], json!({"resourceUri": uri}));
+        let names = if name == "show" {
+            let vendor = "org.school.lab/Course.context_v1";
+            assert_eq!(tool["_meta"][vendor], json!({"resourceUri": uri}));
+            vec![extension, vendor]
+        } else {
+            vec![extension]
+        };
+        assert_eq!(
+            tool["_meta"][TOOL_RESOURCE_LINKS_META],
+            json!({"extensions": names})
+        );
+    }
+    assert_eq!(
+        both.rpc("resources/read", json!({"uri": uri})).await["result"]["contents"][0]["uri"],
+        uri
+    );
+    let start_only = with_metadata::hub().granting([start]);
+    let tools = start_only.rpc("tools/list", json!({})).await;
+    for name in ["show", "start"] {
+        let meta = &listed(&tools, "tools", "name", name).unwrap()["_meta"];
+        assert_eq!(meta[UI_META_KEY]["resourceUri"], BOARD);
+        assert!(meta[extension].is_null());
+        assert!(meta[TOOL_RESOURCE_LINKS_META].is_null());
+    }
+    let read_only = with_metadata::hub().rpc("tools/list", json!({})).await;
+    assert!(listed(&read_only, "tools", "name", "start").is_none());
+    let handler = Hosted::new(with_metadata::Domain);
+    for name in ["show", "start"] {
+        let meta = serde_json::to_value(handler.get_tool(name).unwrap().meta.unwrap()).unwrap();
+        assert_eq!(meta[UI_META_KEY]["resourceUri"], BOARD);
+        assert!(meta[extension].is_null());
     }
 }
 

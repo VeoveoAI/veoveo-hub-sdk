@@ -28,6 +28,7 @@ pub mod registration;
 pub mod skills;
 #[cfg(feature = "tls")]
 pub mod tls;
+pub mod tool_resource_links;
 pub mod usage;
 
 extern crate self as veoveo_hub_sdk;

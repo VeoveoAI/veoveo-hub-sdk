@@ -524,6 +524,19 @@ supplies three things:
    [MCP Apps](src/apps/DESIGN.md#server-obligations) specifies. Discovery and
    registration derive from these same ready entries; there are no owner catalog-list
    hooks or second descriptor/permission tables.
+
+   Use `.tool_resource_meta::<Tool, _>(extension, read)` after declaring a tool
+   or Task and a fixed resource when a namespaced MCP extension links those
+   two routes. The extension can use its own vendor prefix under [MCP's
+   metadata key rules](https://modelcontextprotocol.io/specification/2026-07-28/basic#meta).
+   Both route contracts belong to the provider. The tool listing emits
+   `_meta[extension]` with its `resourceUri` only when the caller can discover
+   the tool and read its linked resource. Only static addresses belong here.
+   A request-free local descriptor lookup keeps registration metadata and
+   App links, and has no caller-gated resource links. The separate
+   `ai.veoveo/tool-resource-links` marker names the emitted extension keys so
+   the Hub can project their URIs for a linked runner. Other metadata, App
+   links, invocation policy and registration remain owned by their routes.
 3. **Optional task support.** A server with durable tasks wraps its
    `DurableTaskService` in `veoveo_hub_sdk::durable_tasks::DurableTasks::tasks_only`. A server
    that also publishes resource changes implements `ResourceSubscriptions` and uses

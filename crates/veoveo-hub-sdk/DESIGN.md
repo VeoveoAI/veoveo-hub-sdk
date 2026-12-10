@@ -1070,7 +1070,8 @@ task and names the skill it follows.
   requirements on `skill://` only under the server's own slug.
 - **Clients.** `HubClient::skills_listing` returns the caller-visible entries and the
   authorized server-level failures reported across all pages. `HubClient::skills`
-  returns just those entries for callers that only need the items. Grant-based
+  returns the entries and preserves the usual call errors for a failed MCP request.
+  Catalog validation and listing limits still return a catalog error. Grant-based
   omissions are silent. `HubClient::skill` gets one skill and
   `HubClient::read_resource` reads a file. The CLI's `skills` prints the entries and
   reports any discovery failures on standard error.

@@ -468,9 +468,13 @@ impl HubClient {
     }
 
     /// The caller-visible Skills entries. Use [`Self::skills_listing`] to also
-    /// inspect provider discovery failures.
+    /// inspect provider discovery failures. Failed requests use the usual call
+    /// errors. Catalog validation and listing limits use [`CallError::Catalog`].
     pub async fn skills(&self) -> Result<Vec<Skill>, CallError> {
-        Ok(self.skills_listing().await?.items)
+        match self.skills_listing().await {
+            Err(CallError::Catalog(CatalogError::Request { error, .. })) => Err(error.into()),
+            listing => listing.map(|listing| listing.items),
+        }
     }
 
     /// The caller-visible Skills entries and Hub discovery failures from each page.

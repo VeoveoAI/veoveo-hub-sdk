@@ -419,7 +419,7 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
             Ok(())
         }
         HubCommand::Skills => {
-            let skills = client.skills().await?;
+            let skills = listed(client.skills_listing().await?);
             if json {
                 return print_json(&skills);
             }

@@ -467,16 +467,21 @@ impl HubClient {
         self.list(catalog::prompts).await
     }
 
-    /// Every skill the caller sees (MCP Skills, SEP-2640), across every page: each entry
-    /// with its frontmatter and the manifest of its files. Read a file with
-    /// [`Self::read_resource`].
+    /// The caller-visible Skills entries. Use [`Self::skills_listing`] to also
+    /// inspect provider discovery failures. Failed requests use the usual call
+    /// errors. Catalog validation and listing limits use [`CallError::Catalog`].
     pub async fn skills(&self) -> Result<Vec<Skill>, CallError> {
-        let (_, skills) = self
-            .request(&Route::Caller, |connection| async move {
-                connection.service.list_all_skills().await
-            })
-            .await?;
-        Ok(skills)
+        match self.skills_listing().await {
+            Err(CallError::Catalog(CatalogError::Request { error, .. })) => Err(error.into()),
+            listing => listing.map(|listing| listing.items),
+        }
+    }
+
+    /// The caller-visible Skills entries and Hub discovery failures from each page.
+    /// Each entry carries its frontmatter and file manifest. Read a file with
+    /// [`Self::read_resource`].
+    pub async fn skills_listing(&self) -> Result<CatalogListing<Skill>, CallError> {
+        self.list(catalog::skills).await
     }
 
     /// The skill whose `SKILL.md` is at `uri`.

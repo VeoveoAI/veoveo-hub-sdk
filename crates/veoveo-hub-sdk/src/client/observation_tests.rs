@@ -1,12 +1,12 @@
-//! Public client observations over real, stateless MCP HTTP. No domain server,
+//! Public client calls over real, stateless MCP HTTP. No domain server,
 //! database, token service or mutating-call retry is part of this fixture.
 use super::*;
 use axum::{Router, http::StatusCode, response::IntoResponse};
 use rmcp::{
     ServerHandler,
     model::{
-        CreateTaskResult, ErrorData, ReadResourceResponse, ServerCapabilities, ServerConfig, Task,
-        TaskStatus,
+        CreateTaskResult, ErrorData, ListSkillsResult, PaginatedRequestParams,
+        ReadResourceResponse, ServerCapabilities, ServerConfig, Task, TaskStatus,
     },
     service::{RequestContext, RoleServer, SubscriptionContext},
     transport::streamable_http_server::StreamableHttpService,
@@ -127,8 +127,19 @@ impl ServerHandler for Source {
                 .enable_tasks()
                 .enable_resources()
                 .enable_resources_subscribe()
+                .enable_skills()
                 .build(),
         )
+    }
+    async fn list_skills(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        Err(ErrorData::invalid_params(
+            "fixture Skills listing refused",
+            None,
+        ))
     }
     async fn call_tool(
         &self,
@@ -301,6 +312,23 @@ async fn bounded<T>(work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), work)
         .await
         .expect("observation fixture exceeded one minute")
+}
+
+#[tokio::test]
+async fn skills_preserves_the_mcp_rejection_and_the_catalog_retains_request_context() {
+    let fixture = Fixture::new(Fault::None).await;
+    assert!(matches!(
+        bounded(fixture.client.skills()).await,
+        Err(CallError::Rejected { code: -32602, message })
+            if message == "fixture Skills listing refused"
+    ));
+    assert!(matches!(
+        bounded(fixture.client.skills_listing()).await,
+        Err(CallError::Catalog(CatalogError::Request {
+            operation: "skills/list",
+            error: ServiceError::McpError(error),
+        })) if error.code.0 == -32602 && error.message == "fixture Skills listing refused"
+    ));
 }
 
 #[tokio::test]

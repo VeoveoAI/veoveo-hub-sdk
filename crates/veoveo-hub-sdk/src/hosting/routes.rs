@@ -224,6 +224,7 @@ pub struct AppBuilder<H = Missing, P = Missing> {
     description: Option<String>,
     icons: Vec<Icon>,
     ui: ResourceUiMeta,
+    app_origin_entry: bool,
     reader: H,
     policy: P,
 }
@@ -237,6 +238,7 @@ impl AppBuilder {
             description: None,
             icons: Vec::new(),
             ui: ResourceUiMeta::default(),
+            app_origin_entry: false,
             reader: Missing,
             policy: Missing,
         }
@@ -263,6 +265,12 @@ impl<H, P> AppBuilder<H, P> {
         self.ui = ui;
         self
     }
+    /// Opens the full application at the root of its registered app origin.
+    /// The routes must declare that origin.
+    pub fn app_origin_entry(mut self) -> Self {
+        self.app_origin_entry = true;
+        self
+    }
     pub fn reader<F>(self, reader: F) -> AppBuilder<Ready<F>, P> {
         AppBuilder {
             uri: self.uri,
@@ -271,6 +279,7 @@ impl<H, P> AppBuilder<H, P> {
             description: self.description,
             icons: self.icons,
             ui: self.ui,
+            app_origin_entry: self.app_origin_entry,
             reader: Ready(reader),
             policy: self.policy,
         }
@@ -283,6 +292,7 @@ impl<H, P> AppBuilder<H, P> {
             description: self.description,
             icons: self.icons,
             ui: self.ui,
+            app_origin_entry: self.app_origin_entry,
             reader: self.reader,
             policy: Ready(policy),
         }
@@ -507,6 +517,7 @@ pub struct RoutesBuilder<D: DomainServer> {
     starts_tasks: bool,
     descriptions: Option<super::ToolDescriptions>,
     apps: BTreeSet<AppUri>,
+    has_origin_entries: bool,
     app_links: Vec<AppLink>,
     public_routes: Vec<PublicRouteDeclaration>,
     app_origin: Option<RoutePolicy>,
@@ -527,6 +538,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             starts_tasks: false,
             descriptions: None,
             apps: BTreeSet::new(),
+            has_origin_entries: false,
             app_links: vec![],
             public_routes: vec![],
             app_origin: None,
@@ -536,6 +548,10 @@ impl<D: DomainServer> RoutesBuilder<D> {
         }
     }
     pub fn build(mut self) -> Routes<D> {
+        assert!(
+            !self.has_origin_entries || self.app_origin.is_some(),
+            "full App entries require a registered app origin"
+        );
         let _ = self.permission_declarations();
         self.link_app_tools();
         if let Some(surfaces) = self.surfaces() {
@@ -881,6 +897,10 @@ impl<D: DomainServer> RoutesBuilder<D> {
         );
         let mut descriptor =
             crate::apps::app_resource_with_meta(app.uri.as_str(), &app.name, app.ui.clone());
+        if app.app_origin_entry {
+            self.has_origin_entries = true;
+            descriptor = crate::apps::app_origin_entry(descriptor);
+        }
         descriptor.title = app.title;
         descriptor.description = app.description;
         descriptor.icons = (!app.icons.is_empty()).then_some(app.icons);

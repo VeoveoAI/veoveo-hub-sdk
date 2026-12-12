@@ -1,7 +1,8 @@
 use rmcp::model::{MetaObject, Resource, ResourceContents, ServerCapabilities, Tool};
 
 use crate::apps::models::{
-    APP_MIME_TYPE, EXTENSION_ID, ResourceUiMeta, ToolUiMeta, UI_META_KEY, UiVisibility,
+    APP_ENTRY_META_KEY, APP_MIME_TYPE, AppEntry, AppEntryTarget, EXTENSION_ID, ResourceUiMeta,
+    ToolUiMeta, UI_META_KEY, UiVisibility,
 };
 
 /// Declares the apps extension in advertised server capabilities so hosts
@@ -27,6 +28,25 @@ pub fn app_resource_with_meta(uri: &str, name: &str, metadata: ResourceUiMeta) -
     Resource::new(uri, name)
         .with_mime_type(APP_MIME_TYPE)
         .with_meta(ui_meta(&metadata))
+}
+
+/// Declares a top-level entry at this server's registered app origin.
+pub fn app_origin_entry(mut resource: Resource) -> Resource {
+    resource.meta.get_or_insert_with(MetaObject::new).insert(
+        APP_ENTRY_META_KEY.to_owned(),
+        serde_json::to_value(AppEntry {
+            target: AppEntryTarget::AppOrigin,
+        })
+        .expect("App entry serializes"),
+    );
+    resource
+}
+
+/// A malformed declaration differs from an ordinary framed App.
+pub fn app_entry(meta: Option<&MetaObject>) -> Result<Option<AppEntry>, serde_json::Error> {
+    meta.and_then(|meta| meta.0.get(APP_ENTRY_META_KEY))
+        .map(|entry| serde_json::from_value(entry.clone()))
+        .transpose()
 }
 
 /// The readable contents of an app view: a self-contained HTML document.
@@ -81,6 +101,33 @@ mod tests {
                 .as_ref()
                 .is_some_and(|meta| meta.0.contains_key(UI_META_KEY))
         );
+    }
+
+    #[test]
+    fn app_origin_entry_is_closed_and_preserves_ui_meta() {
+        let resource = app_resource("ui://example/globe", "globe");
+        assert_eq!(app_entry(resource.meta.as_ref()).unwrap(), None);
+        let declared = app_origin_entry(resource);
+        assert_eq!(
+            app_entry(declared.meta.as_ref()).unwrap(),
+            Some(AppEntry {
+                target: AppEntryTarget::AppOrigin
+            })
+        );
+        let mut meta = declared.meta.unwrap();
+        assert_eq!(
+            meta.0[APP_ENTRY_META_KEY],
+            serde_json::json!({"target": "app-origin"})
+        );
+        assert!(meta.0.contains_key(UI_META_KEY));
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!({"target": "frame"}),
+            serde_json::json!({"target": "app-origin", "url": "https://elsewhere.example/"}),
+        ] {
+            meta.insert(APP_ENTRY_META_KEY.to_owned(), invalid);
+            assert!(app_entry(Some(&meta)).is_err());
+        }
     }
 
     #[test]

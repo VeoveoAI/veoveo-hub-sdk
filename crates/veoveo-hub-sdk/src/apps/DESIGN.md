@@ -35,10 +35,10 @@ app; if it needs new operations, it ships tools.
 
 One exception exists. A server whose UI is an existing full web application, which
 needs its own cookies, storage and HTTP routes, serves it through its
-`authenticated_routes` on its own app origin. Its app resource opens that origin
-top-level with `ui/open-link`; it cannot frame it, since a frame nested in the view
-inherits the view's sandbox and opaque origin, and so has no cookies or storage. The
-app resource stays the entry point that hosts discover and authorize.
+`authenticated_routes` on its own app origin. The host can open the application
+directly as a top-level document. A nested frame would inherit the view's sandbox
+and opaque origin and have no cookies or storage. The App resource remains the
+entry point that hosts discover and authorize.
 
 ## Server Obligations
 
@@ -71,9 +71,12 @@ derive, as for its other routes:
 7. Choose presentation through the specification: the view declares the display modes it
    supports in `ui/initialize` and asks for a change with `ui/request-display-mode`. A
    card supports `inline`; an editor supports only `fullscreen`.
-8. A full web application: the view opens its server's app origin with `ui/open-link`,
-   such as from a button, and frames nothing; a frame nested in the view would inherit
-   the view's `sandbox="allow-scripts"` and opaque origin and hold no session.
+8. A server with a full web application at its registered origin's root can mark
+   its App with `AppBuilder::app_origin_entry()`. Discovery carries
+   `_meta["ai.veoveo/app-entry"] = {"target":"app-origin"}` alongside the standard
+   `_meta.ui`. The SDK accepts only that closed declaration. No field supplies a
+   URL, host or path. The server must also declare its authenticated app origin.
+   The HTML resource remains available for inline MCP tool results.
 
 The lower-level helpers (`extend_capabilities`, `app_resource`, `app_html_contents`,
 `link_tool_to_app`) remain for a server that does not host through `Routes`.
@@ -149,6 +152,12 @@ any host does.
   origin, when the server declares one; the host opens it top-level. It may send
   `ui/open-link` for another exact `ui://` resource; the host resolves it against the
   caller-visible catalog and opens that App's direct URL. Every other target fails.
+- **Full application entries.** For an admitted App with the entry declaration,
+  the host resolves its exact canonical App path to the registered origin's root
+  before navigation. It carries the bounded query as untrusted input. One selection
+  creates one top-level history entry. The host never loads the App document to
+  perform this navigation. The destination independently authenticates the caller
+  and checks access to its data. Ordinary Apps keep their framed presentation.
 - **App origins.** A server's app origin, `{slug}.apps.{host}`, carries only that server's
   `authenticated_routes`, behind the permission the server declares for it. The origin is
   the server's alone: it is never the host page's origin, the proxy's origin or another

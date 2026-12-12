@@ -10,6 +10,21 @@ pub const SPEC_VERSION: &str = "2026-01-26";
 pub const APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 /// `_meta` key under which UI metadata nests on tools and resources.
 pub const UI_META_KEY: &str = "ui";
+/// Resource metadata marking a full application entry.
+pub const APP_ENTRY_META_KEY: &str = "ai.veoveo/app-entry";
+
+/// A declaration permits one destination kind and carries no address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppEntry {
+    pub target: AppEntryTarget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppEntryTarget {
+    AppOrigin,
+}
 
 /// Advertised SEP-1865 MIME support, shared by the host and server producers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

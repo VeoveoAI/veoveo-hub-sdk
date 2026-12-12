@@ -222,6 +222,17 @@ fixture!(with_app, || {
         .build()
 });
 fixture!(without_app, || tools::<Domain>().build());
+fixture!(with_origin_entry, || {
+    tools::<Domain>()
+        .app(
+            AppBuilder::new(board(), "board")
+                .app_origin_entry()
+                .policy(read())
+                .reader(|_, _| async { Ok(HTML.clone()) }),
+        )
+        .app_origin(read())
+        .build()
+});
 fixture!(with_metadata, || {
     tools::<Domain>()
         .task::<Start, _, _>(
@@ -258,6 +269,20 @@ fn listed<'a>(list: &'a Value, member: &str, key: &str, value: &str) -> Option<&
         .unwrap()
         .iter()
         .find(|entry| entry[key] == value)
+}
+
+#[tokio::test]
+async fn full_application_entry_is_listed_and_the_html_remains_readable() {
+    let hub = with_origin_entry::hub();
+    let resources = hub.rpc("resources/list", json!({})).await;
+    let app = listed(&resources, "resources", "uri", BOARD).unwrap();
+    assert_eq!(
+        app["_meta"]["ai.veoveo/app-entry"],
+        json!({"target": "app-origin"})
+    );
+    assert_eq!(app["_meta"]["ui"], json!({}));
+    let read = hub.rpc("resources/read", json!({"uri": BOARD})).await;
+    assert_eq!(read["result"]["contents"][0]["text"], HTML.as_str());
 }
 
 #[tokio::test]

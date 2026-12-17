@@ -348,6 +348,7 @@ impl HubInternalTokenIssuer {
         let now = Utc::now();
         let expires_at = if let Some(context) = &request_context {
             context.validate_for(&actor, &authority)?;
+            context.validate_app_owner(&server, acting_server.is_none())?;
             if context.access_token.oauth_client_id != client {
                 return Err(InternalTokenError::InvalidRequestContext);
             }
@@ -577,6 +578,7 @@ impl HubInternalTokenVerifier {
         }
         if let Some(context) = &invocation.request_context {
             context.validate_for(&invocation.actor, &invocation.authority)?;
+            context.validate_app_owner(&server, acting_server.is_none())?;
             if (acting_server.is_none()
                 && claims.standard.exp > context.access_token.expires_at.timestamp())
                 || context.access_token.oauth_client_id != claims.standard.client_id

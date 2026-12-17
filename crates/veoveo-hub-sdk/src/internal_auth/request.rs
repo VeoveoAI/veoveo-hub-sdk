@@ -1,6 +1,6 @@
 //! Signed request metadata for current policy checks; contains no bearer token.
 use super::*;
-use crate::{AccessTokenSubject, PrincipalKind};
+use crate::{AccessTokenSubject, PrincipalKind, apps::AppUri};
 use veoveo_types::{InvocationMode, InvocationProvenance};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -13,6 +13,9 @@ pub struct HubRequestContext {
     pub access_token: AccessTokenSubject,
     /// JWT-verified source principal before delegated actor derivation.
     pub principal: Principal,
+    /// The Hub-admitted App whose linked tool the browser called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppUri>,
 }
 
 impl HubRequestContext {
@@ -29,6 +32,13 @@ impl HubRequestContext {
             && source.tenant.as_ref() == Some(&authority.tenant)
             && actor.tenant == source.tenant
             && token.invocation_mode == authority.provenance.mode();
+        if self.app.is_some()
+            && (token.invocation_mode != InvocationMode::Direct
+                || token.session_family.is_none()
+                || source.kind != PrincipalKind::User)
+        {
+            return Err(InternalTokenError::InvalidRequestContext);
+        }
         match &authority.provenance {
             InvocationProvenance::Direct { initiator } => {
                 if actor != source {
@@ -128,6 +138,22 @@ impl HubRequestContext {
             || (token.session_family.is_some()
                 && (source.kind != PrincipalKind::User
                     || token.invocation_mode != InvocationMode::Direct))
+        {
+            return Err(InternalTokenError::InvalidRequestContext);
+        }
+        Ok(())
+    }
+
+    /// App provenance is bound to its immediate recipient or exchanging owner.
+    pub(super) fn validate_app_owner(
+        &self,
+        server: &ServerSlug,
+        direct: bool,
+    ) -> Result<(), InternalTokenError> {
+        if self
+            .app
+            .as_ref()
+            .is_some_and(|app| !direct || app.server() != server)
         {
             return Err(InternalTokenError::InvalidRequestContext);
         }

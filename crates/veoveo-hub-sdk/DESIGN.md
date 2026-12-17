@@ -1379,3 +1379,9 @@ of the Domain Collection Paging contract for mutable collections.
 unknown fields during decoding. Raw external JWT claims keep their own admission
 profile. `Principal::group_memberships` resolves each group the caller belongs to with
 its explicit role, or read when the token names none.
+
+The signed `HubRequestContext` can name the canonical `AppUri` of a direct,
+session-bound browser request. Forwarding admits this field only to the App's
+owner, and that owner can carry it on the immediate token exchange for the request.
+The field carries no permission and is omitted from unrelated requests. See
+[Forwarded Identity](src/registration/DESIGN.md#forwarded-identity).

@@ -278,6 +278,12 @@ impl HubInternalTokenIssuer {
             .caller
             .request_context
             .validate_for(&grant.caller.actor, &grant.caller.authority)?;
+        grant.caller.request_context.validate_app_owner(
+            &grant.acting_server.server,
+            grant.task.is_none()
+                && grant.caller.delegation_context.is_none()
+                && expires_at <= grant.caller.request_context.access_token.expires_at,
+        )?;
         if grant.caller.client != grant.caller.request_context.access_token.oauth_client_id {
             return Err(InternalTokenError::InvalidRequestContext);
         }
@@ -373,11 +379,12 @@ impl ExchangedTokenVerifier {
             deployment: invocation.acting_deployment,
             client: claims.client_id.clone(),
         };
+        let expires_at = timestamp_to_datetime(claims.exp, "exp")?;
         validate_delegation(
             Some(&acting_server),
             invocation.task.as_ref(),
             invocation.caller.delegation_context.as_ref(),
-            timestamp_to_datetime(claims.exp, "exp")?,
+            expires_at,
         )?;
         if claims.act
             != prior_actors(
@@ -391,6 +398,12 @@ impl ExchangedTokenVerifier {
             .caller
             .request_context
             .validate_for(&invocation.caller.actor, &invocation.caller.authority)?;
+        invocation.caller.request_context.validate_app_owner(
+            &acting_server.server,
+            invocation.task.is_none()
+                && invocation.caller.delegation_context.is_none()
+                && expires_at <= invocation.caller.request_context.access_token.expires_at,
+        )?;
         if invocation.caller.client
             != invocation
                 .caller
@@ -415,7 +428,7 @@ impl ExchangedTokenVerifier {
             task: invocation.task,
             jwt_id: claims.jti,
             issued_at: timestamp_to_datetime(claims.iat, "iat")?,
-            expires_at: timestamp_to_datetime(claims.exp, "exp")?,
+            expires_at,
         })
     }
 }
@@ -514,6 +527,51 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn app_provenance_survives_only_its_owners_immediate_exchange() {
+        use crate::apps::AppUri;
+
+        let mut request = direct_call("fixture");
+        let app = AppUri::parse("ui://fixture/activity").unwrap();
+        request.request_context.as_mut().unwrap().app = Some(app.clone());
+        let source = verifier("fixture")
+            .verify(&issuer().issue(request).unwrap().bearer_token)
+            .unwrap();
+        let mut grant = grant();
+        grant.caller = DelegatedCaller::of(&source).unwrap();
+        grant.acting_server.server = source.server;
+        grant.acting_server.deployment = source.deployment;
+        grant.expires_at = source.expires_at;
+        let token = issuer()
+            .issue_exchanged(grant.clone())
+            .unwrap()
+            .bearer_token;
+        let claims = exchanged_verifier()
+            .verify(&token, &profile_resource())
+            .unwrap();
+        assert_eq!(claims.caller.request_context.app, Some(app));
+
+        let mut unrelated = grant.clone();
+        unrelated.acting_server.server = ServerSlug::parse("neighbor").unwrap();
+        assert!(matches!(
+            issuer().issue_exchanged(unrelated),
+            Err(InternalTokenError::InvalidRequestContext)
+        ));
+        let mut task = grant.clone();
+        task.task = Some(OpaqueTaskId::parse("fixture-task").unwrap());
+        assert!(matches!(
+            issuer().issue_exchanged(task),
+            Err(InternalTokenError::InvalidRequestContext)
+        ));
+        let mut longer = grant;
+        longer.expires_at =
+            longer.caller.request_context.access_token.expires_at + TimeDelta::seconds(1);
+        assert!(matches!(
+            issuer().issue_exchanged(longer),
+            Err(InternalTokenError::InvalidRequestContext)
+        ));
     }
 
     fn forwarded_exchange(

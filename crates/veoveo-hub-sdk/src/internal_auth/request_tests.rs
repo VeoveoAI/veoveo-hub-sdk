@@ -70,6 +70,68 @@ fn all_invocation_modes_preserve_signed_source_and_session_context() {
 }
 
 #[test]
+fn an_app_context_requires_a_direct_browser_and_its_own_server() {
+    use crate::apps::AppUri;
+
+    let issuer = tests::issuer();
+    let direct = direct_call("fixture");
+    assert!(
+        serde_json::to_value(direct.request_context.as_ref().unwrap())
+            .unwrap()
+            .get("app")
+            .is_none()
+    );
+    let mut with_app = direct;
+    let uri = AppUri::parse("ui://fixture/activity").unwrap();
+    with_app.request_context.as_mut().unwrap().app = Some(uri.clone());
+    let context = with_app.request_context.as_ref().unwrap();
+    let mut raw = serde_json::to_value(context).unwrap();
+    assert_eq!(raw["app"], "ui://fixture/activity");
+    assert_eq!(
+        serde_json::from_value::<HubRequestContext>(raw.clone()).unwrap(),
+        *context
+    );
+    raw["app"] = serde_json::json!("https://fixture.example/activity");
+    assert!(serde_json::from_value::<HubRequestContext>(raw).is_err());
+
+    assert_eq!(
+        tests::verifier("fixture")
+            .verify(&issuer.issue(with_app.clone()).unwrap().bearer_token)
+            .unwrap()
+            .request_context
+            .unwrap()
+            .app,
+        Some(uri.clone())
+    );
+    let mut unrelated = with_app.clone();
+    unrelated.server = ServerSlug::parse("neighbor").unwrap();
+    assert!(matches!(
+        issuer.issue(unrelated),
+        Err(InternalTokenError::InvalidRequestContext)
+    ));
+    with_app
+        .request_context
+        .as_mut()
+        .unwrap()
+        .access_token
+        .session_family = None;
+    assert!(matches!(
+        issuer.issue(with_app),
+        Err(InternalTokenError::InvalidRequestContext)
+    ));
+
+    for mut fixture in fixtures().into_iter().skip(1) {
+        fixture.request_context.app = Some(uri.clone());
+        assert!(matches!(
+            fixture
+                .request_context
+                .validate_for(&fixture.actor, &fixture.authority),
+            Err(InternalTokenError::InvalidRequestContext)
+        ));
+    }
+}
+
+#[test]
 fn execution_capture_survives_a_downstream_hop_to_a_different_deployment() {
     let first = tests::issuer()
         .issue(direct_call("first"))

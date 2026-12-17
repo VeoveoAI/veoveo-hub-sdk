@@ -1,17 +1,45 @@
 //! The address of an MCP App: `ui://{slug}/{page}`.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use veoveo_types::{ResourceAddress, ResourceUri, ResourceUriParts, ServerSlug};
 
 /// An App's `ui://{slug}/{page}` address: the `ui` scheme, the owning server's slug as
 /// the authority and a page path of one or more nonempty segments, in canonical form,
 /// without query or fragment. The slug names the server whose App it is; hosts derive
 /// ownership from it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
 pub struct AppUri {
     uri: ResourceUri,
     server: ServerSlug,
+}
+
+impl FromStr for AppUri {
+    type Err = AppUriError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for AppUri {
+    type Error = AppUriError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<AppUri> for String {
+    fn from(value: AppUri) -> Self {
+        value.as_str().to_owned()
+    }
 }
 
 /// Why a value is not an App address.

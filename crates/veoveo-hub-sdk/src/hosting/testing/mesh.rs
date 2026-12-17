@@ -467,6 +467,7 @@ fn user_caller() -> DelegatedCaller {
         request_context: HubRequestContext {
             execution: crate::hosting::testing::execution_context(),
             audit: veoveo_audit_contract::AuditRequest::background(),
+            app: None,
             access_token: AccessTokenSubject {
                 issuer: actor.issuer.clone(),
                 subject: actor.subject.clone(),

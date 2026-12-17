@@ -504,7 +504,12 @@ Hub. The Hub is the party acting for the caller, so `act` names it by its
 issuer URL. `aud` is the target server's resource URL, its registered MCP endpoint, and
 the invocation claim names the server's slug. The invocation claim also carries the
 profile, the actor, the invocation authority with its tenant, policy revision and
-provenance, and the signed request context when one exists. RFC 7519 §4.2 asks for
+provenance, and the signed request context when one exists. The request context can
+carry an optional `app` with the canonical MCP App URI. The Hub sets this field
+after admitting a direct browser session and a linked tool of that App. The field
+is absent on other requests. The App must belong to the receiving server and the
+caller must be a direct, session-bound user. The App identity describes the request
+source and grants no additional permission. RFC 7519 §4.2 asks for
 collision-resistant names for claims outside the IANA registry, and every registered
 server reads the invocation claim, so it uses a URI in the `veoveo.ai` domain rather
 than a private name. `authorization_details` is omitted when nothing is granted. A
@@ -673,7 +678,10 @@ Hub authenticated it, with the request context, the acting server's slug and, fo
 a Task subject, the Task. It carries the requested permissions that the server
 declared and the caller holds when the Hub issues it. It lives no longer than the
 subject token, and at most five minutes for a Task, whose delegation ends when the
-Task ends even if the token has not expired. The response is the RFC 8693 §2.2.1
+Task ends even if the token has not expired. A request context with an App is
+valid only on the owner's immediate exchange for the same direct browser request.
+It is refused with a Task, delegation chain or expiry beyond the source token.
+The response is the RFC 8693 §2.2.1
 document with `issued_token_type` `urn:ietf:params:oauth:token-type:access_token`,
 `token_type` `Bearer`, `expires_in` and the granted `authorization_details`.
 

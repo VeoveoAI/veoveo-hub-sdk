@@ -265,6 +265,14 @@ Native library failure produces a nonzero process status. The client operates on
 working trees in-process using the public Lore API and links the fork’s native transport.
 Virtual mounts and their background service are outside the command surface.
 
+On macOS, native calls under the CLI's noninteractive policy disable file-based
+Keychain prompts in the process running Lore, including the transport worker.
+The policy applies through native shutdown and preserves a previously disabled
+Keychain interaction state. If Lore cannot read a saved credential, noninteractive
+`lore login` reports `sign_in_required`, with instructions to approve access from an
+interactive invocation. Explicit interactive mode allows a user to answer Keychain
+prompts. Lore owns all credential reads and writes.
+
 ## In A Computer
 
 Every Computer mounts the CLI and runs it as its owner, exactly as OpenCode reaches the
@@ -413,6 +421,12 @@ read-only into the workloads that use it, as a Kubernetes image volume, where th
 binary runs on the C library of the image it is mounted into, a glibc at least as new
 as Debian trixie's. A developer installs it with Cargo from a revision of
 this repository.
+
+For a macOS release distribution, maintainers may sign each release with a stable
+signing identity and signing identifier so macOS can recognize upgrades as the same
+CLI. An ad hoc signature identifies a specific build, so macOS can ask a user to
+approve Keychain access again after reinstalling or rebuilding. See [Apple's code
+signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
 
 ## Build And Test
 

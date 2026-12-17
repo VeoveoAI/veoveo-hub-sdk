@@ -30,6 +30,8 @@ use lore_transport::{
     auth::oidc::{self, discovery::DiscoveryError},
     traits::Environment,
 };
+#[cfg(target_os = "macos")]
+use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -647,7 +649,11 @@ pub async fn checkout(hub: &HubArgs) -> Result<Option<Checkout>> {
             "this checkout has no Hub binding; supply the repository and branch explicitly or clone again through its Hub"
         );
     }
+    #[cfg(target_os = "macos")]
+    let interactive = hub.allows_interactive_login();
     tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let _keychain = suppress_keychain_prompts(interactive)?;
         lore::install_tls_profile()?;
         ensure!(
             !lore::will_use_service(),
@@ -736,6 +742,18 @@ fn managed_remote() -> Option<Url> {
     Some(url)
 }
 
+#[cfg(target_os = "macos")]
+fn suppress_keychain_prompts(interactive: bool) -> Result<Option<KeychainUserInteractionLock>> {
+    let failure = "could not disable macOS Keychain prompts for native Lore";
+    if interactive || !SecKeychain::user_interaction_allowed().context(failure)? {
+        return Ok(None);
+    }
+    // The guard restores interaction on drop. Only acquire it if interaction was enabled.
+    Ok(Some(
+        SecKeychain::disable_user_interaction().context(failure)?,
+    ))
+}
+
 fn run_native(
     args: LoreArgs,
     selected_hub: Option<&Url>,
@@ -744,6 +762,17 @@ fn run_native(
     interactive: bool,
     headless: bool,
 ) -> Result<(Output, i32)> {
+    #[cfg(target_os = "macos")]
+    let _keychain = suppress_keychain_prompts(interactive).map_err(|error| {
+        if matches!(args.command, LoreCommand::Login(_)) {
+            SignInRequired::new(format!(
+                "{error}. Run veoveo --interactive lore login and allow Keychain access if prompted"
+            ))
+            .into()
+        } else {
+            error
+        }
+    })?;
     lore::install_tls_profile()?;
     ensure!(
         !lore::will_use_service(),
@@ -1122,9 +1151,12 @@ async fn run_login(
         }
     }
     if !mode.interactive {
-        return Err(SignInRequired::new(
-            "native Lore approval requires human input. Run veoveo --interactive lore login to sign in",
-        ).into());
+        let message = if cfg!(target_os = "macos") {
+            "native Lore has no usable sign-in. Run veoveo --interactive lore login and allow Keychain access if prompted"
+        } else {
+            "native Lore approval requires human input. Run veoveo --interactive lore login to sign in"
+        };
+        return Err(SignInRequired::new(message).into());
     }
     tokio::time::timeout(
         Duration::from_secs(args.timeout_seconds),
@@ -1681,6 +1713,65 @@ impl OutputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_approval_policy_controls_keychain_interaction() {
+        use clap::Parser as _;
+
+        const CHILD: &str = "_VEOVEO_KEYCHAIN_POLICY_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lore_client::tests::native_approval_policy_controls_keychain_interaction",
+                ])
+                .env(CHILD, "1")
+                .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+
+        let before = SecKeychain::user_interaction_allowed().unwrap();
+        for (flags, interactive) in [
+            (&[][..], false),
+            (&["--non-interactive"][..], false),
+            (&["--json"][..], false),
+            (&["--interactive", "--json"][..], true),
+        ] {
+            let cli = crate::Cli::try_parse_from(
+                ["veoveo"]
+                    .into_iter()
+                    .chain(flags.iter().copied())
+                    .chain(["lore", "login"]),
+            )
+            .unwrap();
+            assert_eq!(cli.hub.allows_interactive_login(), interactive);
+            {
+                let _guard = suppress_keychain_prompts(interactive).unwrap();
+                assert_eq!(
+                    SecKeychain::user_interaction_allowed().unwrap(),
+                    before && interactive
+                );
+                if !interactive {
+                    assert!(
+                        !std::thread::spawn(|| SecKeychain::user_interaction_allowed().unwrap())
+                            .join()
+                            .unwrap()
+                    );
+                    assert!(suppress_keychain_prompts(false).unwrap().is_none());
+                    assert!(!SecKeychain::user_interaction_allowed().unwrap());
+                }
+            }
+            assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);
+        }
+    }
 
     #[test]
     fn oidc_diagnostics_classify_failures_without_printing_provider_data() {

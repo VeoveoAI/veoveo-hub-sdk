@@ -17,7 +17,7 @@ required-features = ["native-lore"]
 
 [features]
 default = ["native-lore"]
-native-lore = ["dep:clap_complete", "dep:futures", "dep:lore", "dep:lore-credential", "dep:lore-revision", "dep:lore-transport", "dep:open", "dep:rustls", "dep:tempfile", "dep:tokio-tungstenite", "dep:veoveo-installation-contract"]
+native-lore = ["dep:clap_complete", "dep:futures", "dep:lore", "dep:lore-credential", "dep:lore-revision", "dep:lore-transport", "dep:open", "dep:rustls", "dep:security-framework", "dep:tempfile", "dep:tokio-tungstenite", "dep:veoveo-installation-contract"]
 
 [dependencies]
 veoveo-hub-sdk = { workspace = true, features = ["client-credentials"] }
@@ -47,6 +47,9 @@ veoveo-installation-contract = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7.0", optional = true }
 
 [dev-dependencies]
 axum.workspace = true

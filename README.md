@@ -120,6 +120,12 @@ also set `VEOVEO_CLI_NON_INTERACTIVE=true`. Missing sign-ins exit with a
 `sign_in_required` error and the command to sign in. Lore uses terminal approval instructions when running in a
 Computer and keeps the Computer's managed owner credentials for its work.
 
+On macOS, noninteractive Lore commands run with Keychain prompts disabled. If a
+stored Lore sign-in needs approval, run `veoveo --interactive lore login` and
+allow Keychain access when prompted. An ad hoc rebuild can require that approval
+again. See the [CLI distribution design](crates/veoveo-hub-sdk-cli/DESIGN.md#distribution)
+for signing release builds.
+
 Generate a shell completion script with `veoveo completions zsh`, `veoveo
 completions bash`, `veoveo completions fish`, or `veoveo completions powershell`.
 

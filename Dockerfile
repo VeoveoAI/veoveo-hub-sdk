@@ -41,6 +41,7 @@ FROM source AS check
 # root-owned registry cache of the dev stage's cargo install. Factory builds never use them.
 # cargo-hack builds every feature of every crate alone, which proves that the contract
 # feature compiles without the server runtime; a test checks its dependency graph.
+# Separate test invocations keep the SDK's pg_query and Lore's lz4-sys out of the same binary.
 RUN --mount=type=cache,id=veoveo-hub-sdk-cargo-registry,target=/usr/local/cargo/registry,uid=1000,sharing=locked \
     --mount=type=cache,id=veoveo-hub-sdk-cargo-git,target=/usr/local/cargo/git,uid=1000,sharing=locked \
     --mount=type=cache,id=veoveo-hub-sdk-target,target=/home/sandbox/src/target,uid=1000,sharing=locked \
@@ -49,14 +50,17 @@ RUN --mount=type=cache,id=veoveo-hub-sdk-cargo-registry,target=/usr/local/cargo/
     && cargo clippy --locked --all-targets --all-features -- -D warnings \
     && cargo deny --locked check \
     && cargo hack check --each-feature --no-dev-deps \
-    && cargo nextest run --locked --profile ci
+    && cargo nextest run --locked --profile ci --workspace --exclude veoveo-hub-sdk-cli --features veoveo-hub-sdk/testing \
+    && mv target/nextest/ci/junit.xml target/nextest/ci/junit-sdk.xml \
+    && cargo nextest run --locked --profile ci -p veoveo-hub-sdk-cli \
+    && mv target/nextest/ci/junit.xml target/nextest/ci/junit-cli.xml
 
 FROM source AS cli-build
 # target/ is a cache mount, so the binary leaves it in the same step.
 RUN --mount=type=cache,id=veoveo-hub-sdk-cargo-registry,target=/usr/local/cargo/registry,uid=1000,sharing=locked \
     --mount=type=cache,id=veoveo-hub-sdk-cargo-git,target=/usr/local/cargo/git,uid=1000,sharing=locked \
     --mount=type=cache,id=veoveo-hub-sdk-target,target=/home/sandbox/src/target,uid=1000,sharing=locked \
-    cargo build --locked --release --bin veoveo \
+    cargo build --locked --release -p veoveo-hub-sdk-cli --bin veoveo \
     && cp target/release/veoveo /home/sandbox/veoveo
 
 # The CLI alone. An installation mounts this image read-only into the workloads that use

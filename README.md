@@ -184,6 +184,15 @@ every feature of every crate and the nextest `ci` profile. The operations tests 
 private PostgreSQL 19.0 clusters through core's store fixture, from the packages the dev
 image installs. It runs the same way on macOS and Linux.
 
+Run the corresponding test groups locally in separate Cargo invocations to keep
+the SDK test parser and embedded Lore's compression library in separate binaries.
+See the [CLI build and test design](crates/veoveo-hub-sdk-cli/DESIGN.md#build-and-test).
+
+```sh
+cargo test --locked --workspace --exclude veoveo-hub-sdk-cli --features veoveo-hub-sdk/testing
+cargo test --locked -p veoveo-hub-sdk-cli
+```
+
 ## Development environment
 
 ```sh

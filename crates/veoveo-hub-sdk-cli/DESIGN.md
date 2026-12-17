@@ -414,6 +414,15 @@ binary runs on the C library of the image it is mounted into, a glibc at least a
 as Debian trixie's. A developer installs it with Cargo from a revision of
 this repository.
 
+## Build And Test
+
+The Docker check runs the SDK and fixture tests in a separate Cargo invocation
+from the CLI tests. SDK test features link the PostgreSQL parser `pg_query`.
+Embedded Lore links `lz4-sys`. Both libraries bundle xxHash and export its C
+symbols, so a combined Cargo test invocation can cause duplicate symbols at link
+time. Package selection keeps both dependency graphs intact. The Docker gate
+runs both groups with the same nextest CI profile and saves both JUnit reports.
+
 ## Use-Case Tests
 
 `tests/use_cases.rs` gives a chat model a request a person would make and checks what

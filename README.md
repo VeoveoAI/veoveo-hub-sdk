@@ -70,13 +70,14 @@ connection.
 
 The SDK checkout supplies the build flags and the dependency patches for embedded Lore.
 Builds need the platform's C toolchain and CMake when building AWS-LC from source.
-A standalone client uses the selected Hub's public URL for native Lore access.
-The first Lore sign-in uses the installation's native approval flow. Later commands
-reuse that session. In a Veoveo Computer the runtime supplies its native Lore
-connection and credentials.
+The embedded client runs without a separate Lore executable.
 
-`veoveo lore repositories` lists access through the Hub's catalog and
-`veoveo lore clone` transfers files and revisions over a native gRPC stream through the Hub's WebSocket.
+`veoveo lore repositories` lists accessible repositories through the Hub catalog
+on a standalone client and the Repo MCP tool in a Computer. `veoveo lore clone`
+and `veoveo lore push` transfer files and revisions through native gRPC. A standalone
+client tunnels gRPC through the selected Hub's WebSocket and reuses its Lore sign-in
+after approval. A Computer reaches the same Lore service through its managed native
+connection and reuses its owner's runtime credentials.
 See the [native transport sequence](crates/veoveo-hub-sdk-cli/DESIGN.md#native-transport-through-hub).
 
 ```sh
@@ -93,7 +94,7 @@ veoveo factory logs
 ```
 
 Use `veoveo lore stage --offline .` when working without a connection. New
-clones prepare the metadata needed for local staging. A plain `lore stage` in
+clones prepare the metadata needed for local staging. `veoveo lore stage .` in
 a remote checkout can read metadata from the configured Lore deployment.
 
 Set `VEOVEO_CLI_LORE_TIMINGS=1` to include native connection and sign-in phase

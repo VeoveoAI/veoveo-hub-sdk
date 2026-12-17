@@ -287,6 +287,13 @@ endpoint. `login` verifies the existing Hub session, while `logout` and `ask` re
 signs its owner in and renews the token, and its agent is OpenCode. Which tools the
 CLI sees and may call is decided by the Hub for the owner, as for OpenCode.
 
+`veoveo lore repositories` calls `repo__list_files` through `/mcp/computer`.
+Clone by name uses that listing to resolve the repository ID. Clone and push
+then use embedded Lore over the Computer's managed native gRPC connection to
+the same Lore service that standalone clients reach through the Hub's WebSocket.
+`veoveo lore login` verifies and reuses the owner's runtime credentials for the
+configured Lore remote. These commands run without a separate Lore executable.
+
 ## Client And Token
 
 With `--keys`, the CLI reads the caller's key with the SDK's `caller_signer` and builds

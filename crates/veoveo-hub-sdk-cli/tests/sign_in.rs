@@ -101,6 +101,7 @@ struct Ledger {
     user_agents: Vec<String>,
     codes_issued: u32,
     tokens_issued: u32,
+    mcp_requests: u32,
 }
 
 struct Shared {
@@ -137,6 +138,7 @@ impl Fake {
             ledger: Mutex::default(),
         });
         let app = Router::new()
+            .nest_service("/mcp/local", fixture_mcp(shared.clone()))
             .route(
                 "/.well-known/oauth-protected-resource/mcp/local",
                 get(protected_resource),
@@ -163,6 +165,44 @@ impl Fake {
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.shared.ledger.lock().unwrap()
     }
+}
+
+fn fixture_mcp(shared: Arc<Shared>) -> Router {
+    #[derive(Clone)]
+    struct Tools;
+    impl rmcp::ServerHandler for Tools {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+    }
+    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        || Ok(Tools),
+        veoveo_hub_sdk::stateless_session_manager(),
+        veoveo_hub_sdk::canonical_streamable_http_server_config(),
+    );
+    Router::new()
+        .fallback_service(service)
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let shared = shared.clone();
+                async move {
+                    if request
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer at-1")
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    shared.ledger.lock().unwrap().mcp_requests += 1;
+                    next.run(request).await
+                }
+            },
+        ))
 }
 
 fn record(shared: &Shared, headers: &HeaderMap) {
@@ -534,7 +574,7 @@ async fn a_browser_sign_in_stores_a_private_grant() {
     let (signed_in, (status, page)) = login_after(&fake, &grants, Vec::new()).await;
     let signed_in = signed_in.unwrap();
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("reached veoveo-hub-sdk-cli"));
+    assert!(page.contains("reached veoveo"));
 
     let ledger = fake.ledger();
     let authorization = &ledger.authorizations[0];
@@ -924,6 +964,7 @@ async fn a_grant_other_users_can_read_is_refused() {
 
 /// The binary's own `login --no-browser` and `logout`, with the address read from its
 /// standard error as a person would copy it.
+#[cfg(feature = "native-lore")]
 #[tokio::test]
 async fn the_cli_signs_in_and_out() {
     let mut config = Config::new();
@@ -933,21 +974,39 @@ async fn the_cli_signs_in_and_out() {
     let scratch = Scratch::new();
     let grants = scratch.grants().directory().to_owned();
     let command = |arguments: &[&str]| {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_veoveo-hub-sdk-cli"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_veoveo"));
         command
             .args(["--hub", fake.base.as_str(), "--grants"])
             .arg(&grants)
             .args(arguments)
             .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
             .env_remove("VEOVEO_CLI_BEARER_ENV")
+            .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
             .env_remove("VEOVEO_CLI_PROFILE")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
     };
-    let mut login = command(&["login", "--no-browser", "--redirect-uri", &redirect])
-        .spawn()
+    let refused = command(&["--json", "login", "--no-browser"])
+        .env("VEOVEO_CLI_NON_INTERACTIVE", "true")
+        .stdin(Stdio::null())
+        .output()
+        .await
         .unwrap();
+    assert!(!refused.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "sign_in_required");
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("Open this address"));
+
+    let mut login = command(&[
+        "--interactive",
+        "login",
+        "--no-browser",
+        "--redirect-uri",
+        &redirect,
+    ])
+    .spawn()
+    .unwrap();
     let mut errors = BufReader::new(login.stderr.take().unwrap()).lines();
     let address = loop {
         let line = errors.next_line().await.unwrap().expect("an address line");
@@ -962,6 +1021,32 @@ async fn the_cli_signs_in_and_out() {
     let printed = String::from_utf8(output.stdout).unwrap();
     assert!(printed.starts_with("Signed in to "), "{printed}");
     assert!(!printed.contains("rt-1") && !printed.contains("at-1"));
+
+    let output = command(&["--non-interactive", "--json", "login"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(session["status"], 0);
+    assert_eq!(session["managed"], false);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !printed.contains("rt-1") && !printed.contains("at-1"),
+        "{printed}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Open this address"));
+    {
+        let ledger = fake.ledger();
+        assert!(ledger.mcp_requests > 0);
+        assert_eq!(ledger.authorizations.len(), 1);
+        assert_eq!(ledger.code_exchanges.len(), 1);
+    }
 
     let output = command(&["logout"]).output().await.unwrap();
     assert!(output.status.success());

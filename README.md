@@ -14,7 +14,7 @@ which holds the protocol-independent platform, and on rmcp, the official MCP Rus
 |---|---|
 | `veoveo-hub-sdk` | The library: the [hosted MCP server contract](crates/veoveo-hub-sdk/DESIGN.md), hosting, forwarded identity, [registration](crates/veoveo-hub-sdk/src/registration/DESIGN.md), [calls to other servers](crates/veoveo-hub-sdk/DESIGN.md#calls-to-other-servers), [MCP Apps](crates/veoveo-hub-sdk/src/apps/DESIGN.md), the MCP Tasks adapter, [Task work](crates/veoveo-hub-sdk/DESIGN.md#task-work) with steps, operations and usage, and the MCP audit vocabulary |
 | `veoveo-hub-sdk-fixture` | The [Observatory test server](crates/veoveo-hub-sdk-fixture/DESIGN.md), Ledger and Relay for calls between servers, Foundry and its fake provider Kiln for operations and usage, and the tool-input fixtures servers use in their tests |
-| `veoveo-hub-sdk-cli` | The [Hub client](crates/veoveo-hub-sdk-cli/DESIGN.md) `veoveo-hub-sdk-cli`, which lists, reads and calls what one installation caller sees, lets a chat model work on a request with those tools, and runs use-case tests against a running installation |
+| `veoveo-hub-sdk-cli` | The [Veoveo CLI](crates/veoveo-hub-sdk-cli/DESIGN.md) `veoveo`, with Hub MCP, Factory and native Lore commands |
 
 Resources and tools are authored as typed declarations. `ResourceRead` binds an
 address to its content, `ToolCall` binds input to a single output, and collection
@@ -31,6 +31,54 @@ source/refinement boundaries. The stale `internal_auth` proof package was remove
 with the Work Context cleanup; its [pinned history](https://github.com/VeoveoAI/veoveo-hub-sdk/tree/a85b72d37bb8e8a90c5c46ed6f1984aae7da9250/proofs/internal_auth)
 remains available. No current complete issuer/verifier or Skills proof is claimed,
 and the broad verification campaign remains paused.
+
+
+## Install the CLI
+
+From the SDK checkout with its pinned Rust toolchain, install the single native binary:
+
+```sh
+cargo install --locked --path crates/veoveo-hub-sdk-cli
+veoveo --hub https://veoveo.example.com --interactive login
+veoveo --hub https://veoveo.example.com tools
+veoveo --hub https://veoveo.example.com lore repositories
+```
+
+The SDK checkout supplies the build flags and the dependency patches for embedded Lore.
+Builds need the platform's C toolchain and CMake when building AWS-LC from source.
+A standalone client needs a network route and certificate trust for the installation's
+native Lore endpoint to clone or push. In a Veoveo Computer the environment already
+supplies the Hub and Lore endpoints and credentials.
+
+```sh
+veoveo --interactive lore --lore-remote grpcs://lore.example.com:41337 login
+veoveo --hub https://veoveo.example.com lore --lore-remote grpcs://lore.example.com:41337 clone demo
+cd demo
+veoveo lore status
+veoveo lore branch create preview
+veoveo lore stage .
+veoveo lore commit -m "Update demo"
+veoveo lore push
+```
+
+In a Computer, agents can verify the existing Hub and Lore sign-ins and inspect a
+working tree without opening a browser or waiting for approval.
+
+```sh
+veoveo --non-interactive --json login
+veoveo --non-interactive --json lore login
+veoveo --json lore status
+veoveo --json factory list
+```
+
+Redirected input or output and `--json` default to noninteractive. An agent can
+also set `VEOVEO_CLI_NON_INTERACTIVE=true`. Missing sign-ins exit with a
+`sign_in_required` error. For a personal session, run the relevant login with
+`--interactive`. Lore uses terminal approval instructions when running in a
+Computer and keeps the Computer's managed owner credentials for its work.
+
+Projects that use only the CLI package's Rust library can declare it with
+`default-features = false` to exclude the executable and native Lore dependency.
 
 ## Features
 

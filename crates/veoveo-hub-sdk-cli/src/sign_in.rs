@@ -277,11 +277,9 @@ async fn callback(listener: &TcpListener, path: &str, state: &str) -> Result<Str
 }
 
 const SIGNED_IN_PAGE: &str =
-    "The sign-in reached veoveo-hub-sdk-cli. You can close this window and return to the terminal.";
-const REFUSED_PAGE: &str =
-    "The Hub did not sign you in. veoveo-hub-sdk-cli shows why in the terminal.";
-const FOREIGN_PAGE: &str =
-    "This address does not belong to the sign-in veoveo-hub-sdk-cli is waiting for.";
+    "The sign-in reached veoveo. You can close this window and return to the terminal.";
+const REFUSED_PAGE: &str = "The Hub did not sign you in. veoveo shows why in the terminal.";
+const FOREIGN_PAGE: &str = "This address does not belong to the sign-in veoveo is waiting for.";
 
 async fn answer(mut stream: TcpStream, path: &str, state: &str) -> Option<Outcome> {
     let head = tokio::time::timeout(CALLBACK_READ_TIMEOUT, read_head(&mut stream))
@@ -367,7 +365,7 @@ fn request_target(head: &[u8]) -> Option<&str> {
 
 async fn respond(stream: &mut TcpStream, status: &str, text: &str) {
     let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>veoveo-hub-sdk-cli</title></head><body><p>{text}</p></body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Veoveo sign-in</title></head><body><p>{text}</p></body></html>"
     );
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",

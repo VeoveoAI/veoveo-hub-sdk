@@ -56,10 +56,10 @@ FROM source AS cli-build
 RUN --mount=type=cache,id=veoveo-hub-sdk-cargo-registry,target=/usr/local/cargo/registry,uid=1000,sharing=locked \
     --mount=type=cache,id=veoveo-hub-sdk-cargo-git,target=/usr/local/cargo/git,uid=1000,sharing=locked \
     --mount=type=cache,id=veoveo-hub-sdk-target,target=/home/sandbox/src/target,uid=1000,sharing=locked \
-    cargo build --locked --release --bin veoveo-hub-sdk-cli \
-    && cp target/release/veoveo-hub-sdk-cli /home/sandbox/veoveo-hub-sdk-cli
+    cargo build --locked --release --bin veoveo \
+    && cp target/release/veoveo /home/sandbox/veoveo
 
 # The CLI alone. An installation mounts this image read-only into the workloads that use
 # it, where the binary runs on the C library of the image it is mounted into.
 FROM scratch AS cli
-COPY --from=cli-build --chmod=0755 /home/sandbox/veoveo-hub-sdk-cli /usr/local/bin/veoveo-hub-sdk-cli
+COPY --from=cli-build --chmod=0755 /home/sandbox/veoveo /usr/local/bin/veoveo

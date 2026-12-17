@@ -91,6 +91,12 @@ url = "2.5.9"
 uuid = { version = "1.24.1", features = ["serde", "v4", "v5", "v7"] }
 zeroize = "1.9.1"
 
+# Lore keeps these fixes in its own workspace. Cargo applies patches only at
+# the consuming workspace root, so select the same sources as the fork.
+[patch.crates-io]
+glob-match = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a" }
+quinn-proto = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_qualifications = "warn"

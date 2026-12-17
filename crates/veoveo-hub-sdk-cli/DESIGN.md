@@ -1,7 +1,9 @@
-# Hub Client Design
+# Veoveo CLI Design
 
-`veoveo-hub-sdk-cli` is a command-line MCP client for one installation's Hub,
-built on the SDK's `HubClient`. It acts as one of the installation's OAuth clients: it lists the tools, resources,
+`veoveo` is the terminal client for a Veoveo installation. Its MCP commands use
+the SDK's `HubClient`. Its `lore` commands link the public Rust API of the pinned
+Veoveo Lore fork and operate on local and remote repositories. Repository and
+Factory conveniences use the existing Hub contracts and live in the CLI binary. It acts as one of the installation's OAuth clients: it lists the tools, resources,
 prompts and skills that caller sees, shows a skill, reads a resource, calls a tool and waits for a Task-backed
 tool to end. Its `ask` command lets a chat model work on a request with the caller's
 tools, and every call the model makes reaches the Hub as an ordinary call from that
@@ -52,8 +54,8 @@ origin's host to another socket address while each request keeps the origin's na
 a host reaches a local installation's published edge:
 
 ```sh
-veoveo-hub-sdk-cli --connect 127.0.0.1:8080 --keys state/callers tools
-veoveo-hub-sdk-cli --connect 127.0.0.1:8080 --keys state/callers --caller acceptance-admin \
+veoveo --connect 127.0.0.1:8080 --keys state/callers tools
+veoveo --connect 127.0.0.1:8080 --keys state/callers --caller acceptance-admin \
   ask --env-file .env "Generate an image of a red circle with the fake text-to-image model."
 ```
 
@@ -64,10 +66,10 @@ veoveo-hub-sdk-cli --connect 127.0.0.1:8080 --keys state/callers --caller accept
 existing bearer in that variable through `StaticBearer`. It accepts native opaque
 credential references and requires no caller key, caller ID or scope. It conflicts
 with `--keys`; issuance and renewal belong to the caller's trusted runtime. So with a
-bearer from the environment, `login`, `logout` and `ask` refuse before they contact
+bearer from the environment, `logout` and `ask` refuse before they contact
 anything, each saying that it does not apply and naming the variable: the runtime
 signs the caller in, renews and revokes the credential and runs its own agent, so the
-CLI has no grant to store or revoke and no chat model. See [In A Computer](#in-a-computer).
+CLI has no grant to store or revoke and no chat model. With a runtime credential, `login` verifies the existing session. See [In A Computer](#in-a-computer).
 
 With neither `--keys` nor `--bearer-env`, a command acts as the person whose grant
 `login` stored for the `--hub` origin and `--profile`. `--grants` (or
@@ -77,9 +79,9 @@ when `XDG_CONFIG_HOME` names no absolute directory. `login` and `logout` act on 
 directory whatever `--keys` says:
 
 ```sh
-veoveo-hub-sdk-cli --hub https://veoveo.example.com login
-veoveo-hub-sdk-cli --hub https://veoveo.example.com tools
-veoveo-hub-sdk-cli --hub https://veoveo.example.com logout
+veoveo --hub https://veoveo.example.com login
+veoveo --hub https://veoveo.example.com tools
+veoveo --hub https://veoveo.example.com logout
 ```
 
 `--json` prints JSON: the listing, the call result, a Task's `tasks/get` answer or its
@@ -91,6 +93,59 @@ variable (`VEOVEO_CLI_HUB`, `VEOVEO_CLI_CONNECT`, `VEOVEO_CLI_KEY_DIRECTORY`,
 `VEOVEO_CLI_PROFILE`), as do `login`'s `--client` and `--redirect-uri` and `ask`'s
 `--model-url` and `--model`.
 
+## Lore and Factory commands
+
+The `veoveo-hub-sdk-cli` package builds one executable on macOS, Linux and Windows,
+named `veoveo` (`veoveo.exe` on Windows). The package, public OAuth client identifier, User-Agent and stored Hub
+grant paths retain their existing names. On Windows the browser opens through the system handler. Hub grants keep the existing XDG or home directory when set, and otherwise use the user’s local application data directory. The SDK library remains independent of Lore
+and Console. The binary installs the Hub and Lore TLS profiles before using those APIs.
+
+| Command | Behavior |
+|---|---|
+| `lore repositories` | Lists accessible repositories through `GET /lore/repositories` from a standalone client. A Computer uses `repo__list_files` with empty arguments through its existing MCP profile. |
+| `lore create <name>`, `lore share <repository>` | Creates or shares a repository with the Hub Console tool and the caller’s existing grant. |
+| `lore login`, `lore logout` | Uses Lore’s native login and logout. A working tree supplies its native remote. Outside one, logout uses an explicit issuer or the selected Hub’s /oauth issuer. Logout removes all identities for that issuer unless `--user` selects one. |
+| `lore clone <url-or-repository> [directory]` | Clones an explicit secure native URL or resolves a repository ID or exact unambiguous name from the Hub catalog and appends its ID to the configured Lore server URL. An exact 32-digit hexadecimal ID can be used without consulting the catalog. |
+| `lore init [directory]` | Creates an offline repository and its ordinary working tree. An explicit `--remote <repository-url>` creates a native repository there and sets it as the working tree’s remote. |
+| `lore status`, `lore stage`, `lore commit`, `lore diff`, `lore history` | Runs native Lore repository operations in the current working tree or a tree named by `--repository-path`. Status and directory staging scan for files written outside Lore unless `--no-scan` is given. |
+| `lore branch list`, `create`, `switch` | Lists local or remote branches, creates and enters a new branch from the current working tree, or switches using Lore’s safeguards for pending changes. |
+| `lore push`, `lore sync` | Publishes or synchronizes an ordinary working tree through its native Lore remote. |
+| `factory list`, `status`, `logs`, `watch`, `select` | Dispatches to the matching existing Console tool through the caller’s MCP profile and permissions. |
+
+`--lore-remote` (or `VEOVEO_LORE_REMOTE`) names the installation’s native Lore server
+base URL. The repository’s recorded remote takes precedence for working-tree commands
+that use it. Clone targets can be given directly. Hub repository discovery identifies
+repository IDs, names and access levels. It grants no additional permissions. Directory
+selection derives a local name from the repository only when that name is a single safe
+path component. Mac and Windows users must be able to resolve and reach the native
+Lore gRPC endpoint and trust its certificate. Hub’s public MCP URL alone cannot serve
+native clone, sync or push.
+
+Agent invocations use `--non-interactive` (also `VEOVEO_CLI_NON_INTERACTIVE=true`).
+Redirected stdin or stdout or `--json` selects noninteractive behavior by default.
+Explicit `--interactive` enables human approval in those contexts.
+Hub login verifies an existing credential with a bounded MCP listing. Lore login verifies a
+managed credential with a bounded native repository listing at the configured remote.
+A standalone Lore login checks the native token store and verifies a matching session with
+a native listing. A listing can confirm a sign-in even when the caller holds no repositories.
+With no verified sign-in, a noninteractive command returns a nonzero status and a JSON
+error when requested. It starts no browser or device grant. `--reauthenticate` asks for
+a fresh human-approved native Lore device flow.
+
+Native Lore authentication uses the remote’s announced OAuth device flow and stores its
+credentials through Lore’s own secure store, separate from the Hub MCP grant. The CLI
+passes the configured opaque credential reference in a Computer through Lore’s usual
+environment-based credential inputs. `lore login --no-browser` prints approval
+instructions to stderr for a user to open. Inside a Computer, approval is shown as terminal instructions. A direct device sign-in
+does not replace the managed owner’s credentials. Only the exact configured native Lore
+authority can receive the opaque managed reference. Other native operations report a
+refused credential instead of starting an interactive login. Offline commands require no Hub
+session. Native output in JSON is a status and the selected public Lore events, using the
+library’s event formats. Human output shows paths, status, diff text and revision data.
+Native library failure produces a nonzero process status. The client operates on ordinary
+working trees in-process using the public Lore API and links the fork’s native transport.
+Virtual mounts and their background service are outside the command surface.
+
 ## In A Computer
 
 Every Computer mounts the CLI and runs it as its owner, exactly as OpenCode reaches the
@@ -101,7 +156,7 @@ origin, `VEOVEO_CLI_PROFILE=computer` and
 `COMPUTER_HUB_REFERENCE` placeholder as its bearer, which the sandbox's proxy replaces
 with the owner's Hub token. The Computer's policy admits that endpoint, with that
 credential, for the CLI's mounted binary as it does for OpenCode, and never the model
-endpoint. `login`, `logout` and `ask` say that they do not apply there: the Computer
+endpoint. `login` verifies the existing Hub session, while `logout` and `ask` require a standalone session: the Computer
 signs its owner in and renews the token, and its agent is OpenCode. Which tools the
 CLI sees and may call is decided by the Hub for the owner, as for OpenCode.
 
@@ -182,7 +237,7 @@ unexpired, so a renewal due at two thirds of the token's lifetime has the remain
 to succeed, and tries again 5 seconds later. A process that ends mid-renewal leaves the
 grant with its refresh token, which the next renewal sends as above.
 
-Every error that a new sign-in resolves ends with ``run `veoveo-hub-sdk-cli login` ``:
+Every error that a new sign-in resolves ends with ``run `veoveo login` ``:
 no grant, an expired sign-in, a refused renewal or a removed grant. A renewal that got no
 answer says the sign-in keeps its refresh token and renews again; its bearer serves at the
 next request once the Hub answers, and a bearer whose sign-in ended serves again once the
@@ -229,7 +284,7 @@ from `--env-file`, and the CLI sends it only to the model endpoint. The default 
 ## Distribution
 
 The `cli` target of the repository's `Dockerfile` builds an image that holds only
-`/usr/local/bin/veoveo-hub-sdk-cli`, compiled in the `dev` stage's Debian trixie. An
+`/usr/local/bin/veoveo`, compiled in the `dev` stage's Debian trixie. An
 installation does not copy the binary into another image: it mounts this image
 read-only into the workloads that use it, as a Kubernetes image volume, where the
 binary runs on the C library of the image it is mounted into, a glibc at least as new

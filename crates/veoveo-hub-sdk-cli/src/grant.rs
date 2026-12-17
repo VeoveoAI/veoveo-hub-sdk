@@ -56,7 +56,7 @@ const RESENDS: [Duration; 3] = [
 pub const RENEW_AGAIN: Duration = Duration::from_secs(5);
 
 /// What every error that a new sign-in resolves tells the person to do.
-pub const LOGIN: &str = "run `veoveo-hub-sdk-cli login`";
+pub const LOGIN: &str = "run `veoveo login`";
 
 /// A token value. It serializes as itself into the grant file and nowhere else, and its
 /// `Debug` form shows no part of it.
@@ -336,7 +336,7 @@ impl GrantStore {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     Err(TryLockError::WouldBlock) => bail!(
-                        "another veoveo-hub-sdk-cli process has held {} for {} seconds; end it and try again",
+                        "another veoveo process has held {} for {} seconds; end it and try again",
                         path.display(),
                         LOCK_WAIT.as_secs()
                     ),
@@ -417,6 +417,18 @@ pub struct GrantBearer {
     inner: Arc<Inner>,
 }
 
+/// No stored Hub grant can authenticate this profile without another human sign-in.
+#[derive(Debug)]
+pub struct SignInUnavailable(String);
+
+impl fmt::Display for SignInUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignInUnavailable {}
+
 struct Inner {
     grants: GrantStore,
     hub: Url,
@@ -463,13 +475,13 @@ impl GrantBearer {
         profile: &HubProfileId,
         http: reqwest::Client,
     ) -> Result<Self> {
-        let grant = grants.load(hub, profile)?.with_context(|| {
-            format!(
+        let grant = grants.load(hub, profile)?.ok_or_else(|| {
+            SignInUnavailable(format!(
                 "there is no sign-in to {} for profile {profile}; {LOGIN}",
                 hub.origin().ascii_serialization()
-            )
+            ))
         })?;
-        grant.usable(Utc::now()).map_err(|reason| anyhow!(reason))?;
+        grant.usable(Utc::now()).map_err(SignInUnavailable)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 grants,
@@ -736,15 +748,18 @@ mod tests {
 
     #[test]
     fn the_default_directory_follows_xdg() {
-        let path = GrantStore::default_directory(Some("/xdg".into()), Some("/home/person".into()))
-            .unwrap();
-        assert_eq!(path, Path::new("/xdg/veoveo-hub-sdk-cli/grants"));
+        let (xdg, home) = if cfg!(windows) {
+            ("C:/xdg", "C:/Users/person")
+        } else {
+            ("/xdg", "/home/person")
+        };
+        let path = GrantStore::default_directory(Some(xdg.into()), Some(home.into())).unwrap();
+        assert_eq!(path, Path::new(xdg).join("veoveo-hub-sdk-cli/grants"));
         let path =
-            GrantStore::default_directory(Some("relative".into()), Some("/home/person".into()))
-                .unwrap();
+            GrantStore::default_directory(Some("relative".into()), Some(home.into())).unwrap();
         assert_eq!(
             path,
-            Path::new("/home/person/.config/veoveo-hub-sdk-cli/grants")
+            Path::new(home).join(".config/veoveo-hub-sdk-cli/grants")
         );
         assert!(GrantStore::default_directory(None, None).is_err());
     }

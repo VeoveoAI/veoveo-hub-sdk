@@ -1,3 +1,5 @@
+#![cfg(feature = "native-lore")]
+
 //! `tasks get` and `tasks cancel` as a Computer runs them, against a real MCP server that
 //! runs one Task of the caller's and refuses every other identifier, as the Hub refuses
 //! a Task the caller does not reach. Its one tool is a write that names that Task in its
@@ -122,7 +124,7 @@ async fn hub(server: OneTask) -> String {
 
 /// The CLI with the Computer template's environment, and its exit status and JSON output.
 async fn cli(origin: &str, arguments: &[&str]) -> (bool, Value) {
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_veoveo-hub-sdk-cli"))
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_veoveo"))
         .args(arguments)
         .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
         .env_remove("VEOVEO_CLI_GRANT_DIRECTORY")

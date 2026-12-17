@@ -2,3 +2,7 @@
 # committed in their own checkout. The SDK owns no queries.
 [env]
 SQLX_OFFLINE = "true"
+
+[build]
+# Required by the pinned Lore library and its Tokio and UUID dependencies.
+rustflags = ["--cfg", "tokio_unstable", "--cfg", "uuid_unstable"]

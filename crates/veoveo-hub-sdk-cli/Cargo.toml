@@ -11,8 +11,13 @@ name = "veoveo_hub_sdk_cli"
 path = "src/lib.rs"
 
 [[bin]]
-name = "veoveo-hub-sdk-cli"
+name = "veoveo"
 path = "src/main.rs"
+required-features = ["native-lore"]
+
+[features]
+default = ["native-lore"]
+native-lore = ["dep:lore", "dep:lore-credential", "dep:lore-revision", "dep:open"]
 
 [dependencies]
 veoveo-hub-sdk = { workspace = true, features = ["client-credentials"] }
@@ -21,6 +26,10 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+lore = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
+lore-credential = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
+lore-revision = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
+open = { version = "5.4.5", optional = true }
 reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 serde.workspace = true

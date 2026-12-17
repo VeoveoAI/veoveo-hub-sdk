@@ -1,0 +1,1149 @@
+use std::{
+    env,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand};
+use lore::{
+    auth::{self, LoreAuthLocalUserInfoArgs, LoreAuthLoginInteractiveArgs, LoreAuthLogoutArgs},
+    branch::{
+        self, LoreBranchCreateArgs, LoreBranchListArgs, LoreBranchPushArgs, LoreBranchSwitchArgs,
+    },
+    file::{self, LoreFileDiffArgs, LoreFileStageArgs},
+    interface::{
+        LoreArray, LoreEvent, LoreEventCallback, LoreGlobalArgs, LoreSharedStoreMode, LoreString,
+    },
+    repository::{
+        self, LoreRepositoryCloneArgs, LoreRepositoryCreateArgs, LoreRepositoryListArgs,
+        LoreRepositoryStatusArgs,
+    },
+    revision::{self, LoreRevisionCommitArgs, LoreRevisionHistoryArgs, LoreRevisionSyncArgs},
+};
+use lore_revision::{
+    auth::login::remote_auth_endpoint, interface::ExecutionContext, relay::EventDispatcher,
+    runtime::LORE_CONTEXT,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use url::{Host, Url};
+
+use crate::{
+    DEFAULT_HUB_ORIGIN, HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, platform, print_json,
+};
+
+#[derive(Args)]
+pub struct LoreArgs {
+    #[command(subcommand)]
+    command: LoreCommand,
+    /// Native Lore server base URL for repository names and sign-in.
+    #[arg(long, env = "VEOVEO_LORE_REMOTE", global = true)]
+    lore_remote: Option<Url>,
+    /// Run against this working tree. Relative file arguments resolve from this directory.
+    #[arg(long, global = true)]
+    repository_path: Option<PathBuf>,
+    /// The author or runtime identity to use for native Lore operations.
+    #[arg(long, env = "LORE_IDENTITY", global = true)]
+    identity: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum LoreCommand {
+    /// List the repositories the Hub lets you read.
+    #[command(visible_alias = "list")]
+    Repositories,
+    /// Create a shared repository on the installation through Hub.
+    Create {
+        name: String,
+        /// Complete registration for this ID after an interrupted creation.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Set a person or group's access to a repository through Hub.
+    Share {
+        /// The repository's ID.
+        repository: String,
+        #[arg(long, required_unless_present = "group", conflicts_with = "group")]
+        person: Option<String>,
+        #[arg(long, required_unless_present = "person")]
+        group: Option<String>,
+        #[arg(value_enum)]
+        access: platform::ShareAccess,
+    },
+    /// Verify a native Lore sign-in, or ask a human to approve a new one.
+    Login(NativeLogin),
+    /// Remove native Lore sign-ins at the issuer. Use --user to remove just one.
+    Logout {
+        /// OAuth issuer. Defaults to the working tree's issuer or the selected Hub's /oauth issuer.
+        #[arg(long)]
+        issuer: Option<Url>,
+        /// Remove only this identity's sign-in.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Make an ordinary working tree from a repository URL, name or ID.
+    Clone {
+        source: String,
+        directory: Option<PathBuf>,
+        #[arg(long)]
+        revision: Option<String>,
+        /// Clone the latest revision on this branch.
+        #[arg(long, conflicts_with = "revision")]
+        branch: Option<String>,
+    },
+    /// Create an ordinary repository, offline unless a remote is supplied.
+    Init {
+        #[arg(default_value = ".")]
+        directory: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        /// Create the repository on this native Lore remote and set it as the working tree's remote.
+        #[arg(long, conflicts_with = "name")]
+        remote: Option<Url>,
+    },
+    /// Show the current branch and pending file changes.
+    Status {
+        #[arg(long, conflicts_with = "no_scan")]
+        scan: bool,
+        /// Use the recorded dirty state instead of scanning the working tree.
+        #[arg(long)]
+        no_scan: bool,
+        #[arg(long)]
+        offline: bool,
+        paths: Vec<PathBuf>,
+    },
+    /// Stage files. Directories are scanned recursively by default.
+    Stage {
+        #[arg(long, conflicts_with = "no_scan")]
+        scan: bool,
+        /// Use the recorded dirty state in directories.
+        #[arg(long)]
+        no_scan: bool,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Commit the staged changes as a revision.
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        #[arg(long)]
+        offline: bool,
+    },
+    /// List, create and switch native branches.
+    #[command(subcommand)]
+    Branch(BranchCommand),
+    /// Publish revisions to the configured native remote.
+    Push {
+        /// Defaults to the current branch.
+        branch: Option<String>,
+    },
+    /// Synchronize with the configured native remote.
+    Sync {
+        /// Defaults to the current branch tip.
+        revision: Option<String>,
+        /// Discard local modifications while synchronizing.
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Print a unified diff against the working tree or a target revision.
+    Diff {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        context: u32,
+        paths: Vec<PathBuf>,
+    },
+    /// List native revision identifiers and their parents.
+    History {
+        #[arg(long)]
+        revision: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+    },
+}
+
+#[derive(Args)]
+struct NativeLogin {
+    remote: Option<Url>,
+    /// Print the approval instructions for you to open.
+    #[arg(long)]
+    no_browser: bool,
+    /// Keep an existing valid sign-in (the default).
+    #[arg(long, conflicts_with = "reauthenticate")]
+    reuse_session: bool,
+    /// Start a fresh human sign-in. This does not change a Computer's managed owner.
+    #[arg(long)]
+    reauthenticate: bool,
+    /// Maximum time to wait for human approval.
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=900))]
+    timeout_seconds: u64,
+}
+
+struct SignInMode {
+    interactive: bool,
+    headless: bool,
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum BranchCommand {
+    /// List the branches in this working tree.
+    List {
+        /// List remote branches instead.
+        #[arg(long)]
+        remote: bool,
+        /// Include archived local branches.
+        #[arg(long, conflicts_with = "remote")]
+        archived: bool,
+    },
+    /// Create and enter a branch at the current revision.
+    Create {
+        name: String,
+        /// Use only local data.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Switch to an existing branch using Lore's normal safeguards.
+    Switch {
+        name: String,
+        /// Stop at a particular revision on the target branch.
+        #[arg(long)]
+        revision: Option<String>,
+        /// Switch to the latest local revision without contacting the remote.
+        #[arg(long)]
+        offline: bool,
+    },
+}
+
+pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
+    match &mut args.command {
+        LoreCommand::Repositories => {
+            let result = platform::repositories(hub).await?;
+            if hub.json {
+                return print_json(&result);
+            }
+            for repo in result.repositories {
+                println!(
+                    "{}  {}{}",
+                    repo.id,
+                    repo.name,
+                    repo.access.map_or_else(String::new, |a| format!(" ({a})"))
+                );
+            }
+            return Ok(());
+        }
+        LoreCommand::Create { name, id } => {
+            return platform::create_repository(hub, std::mem::take(name), id.take()).await;
+        }
+        LoreCommand::Share {
+            repository,
+            person,
+            group,
+            access,
+        } => {
+            return platform::share_repository(
+                hub,
+                std::mem::take(repository),
+                person.take(),
+                group.take(),
+                *access,
+            )
+            .await;
+        }
+        LoreCommand::Clone {
+            source, directory, ..
+        } => {
+            let target =
+                clone_target(hub, args.lore_remote.as_ref(), source, directory.take()).await?;
+            *source = target.0.to_string();
+            *directory = Some(target.1);
+        }
+        _ => {}
+    }
+    let json = hub.json;
+    let interactive = hub.allows_interactive_login();
+    let headless = hub.profile == "computer";
+    let selected_hub = hub.hub.clone();
+    tokio::task::spawn_blocking(move || {
+        run_native(args, &selected_hub, json, interactive, headless)
+    })
+    .await
+    .context("the native Lore command did not finish")?
+}
+
+async fn clone_target(
+    hub: &HubArgs,
+    server: Option<&Url>,
+    source: &str,
+    directory: Option<PathBuf>,
+) -> Result<(Url, PathBuf)> {
+    if source.contains("://") {
+        let remote = Url::parse(source).context("invalid native Lore URL")?;
+        validate_remote(&remote, false)?;
+        let name = remote
+            .path_segments()
+            .and_then(Iterator::last)
+            .unwrap_or_default();
+        let directory = directory.map_or_else(|| default_directory(name), Ok)?;
+        return Ok((remote, directory));
+    }
+
+    let server =
+        server.context("set --lore-remote or VEOVEO_LORE_REMOTE to clone by name or ID")?;
+    if source.len() == 32 && source.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let directory = directory.map_or_else(|| default_directory(source), Ok)?;
+        return Ok((repository_url(server, source)?, directory));
+    }
+    let repositories = platform::repositories(hub).await?;
+    let repository = repositories.resolve(source)?;
+    let directory = directory.map_or_else(|| default_directory(&repository.name), Ok)?;
+    Ok((repository_url(server, &repository.id)?, directory))
+}
+
+fn repository_url(server: &Url, repository: &str) -> Result<Url> {
+    validate_remote(server, true)?;
+    ensure!(
+        !repository.is_empty() && !repository.contains('/') && !repository.contains('\\'),
+        "the Hub returned an invalid repository ID"
+    );
+    let mut url = server.clone();
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("the native Lore server URL has no path segments"))?
+        .pop_if_empty()
+        .push(repository);
+    Ok(url)
+}
+
+fn validate_remote(url: &Url, base: bool) -> Result<()> {
+    let local = match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        }
+        None => false,
+    };
+    ensure!(
+        url.has_host()
+            && (matches!(url.scheme(), "grpcs" | "lores")
+                || (local && matches!(url.scheme(), "grpc" | "lore"))),
+        "use a secure grpcs:// or lores:// Lore URL; plaintext is only supported on loopback",
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "the Lore URL must not contain credentials, query parameters or a fragment",
+    );
+    if base {
+        ensure!(
+            matches!(url.path(), "" | "/"),
+            "the Lore server URL must not name a repository"
+        );
+    } else {
+        ensure!(
+            url.path_segments()
+                .and_then(Iterator::last)
+                .is_some_and(|name| !name.is_empty()),
+            "the Lore URL must name a repository"
+        );
+    }
+    Ok(())
+}
+
+fn default_directory(name: &str) -> Result<PathBuf> {
+    let path = Path::new(name);
+    if let (Some(Component::Normal(_)), None) = (path.components().next(), path.components().nth(1))
+        && !name.contains(['/', '\\', ':'])
+    {
+        return Ok(path.to_path_buf());
+    }
+    bail!("the remote name cannot be used as a local directory; supply the directory explicitly")
+}
+
+fn path_value(path: &Path) -> Result<LoreString> {
+    let value = path
+        .to_str()
+        .with_context(|| format!("{} is not a Unicode path", path.display()))?;
+    Ok(value.into())
+}
+
+fn working_tree(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|directory| directory.join(".lore").is_dir() || directory.join(".urc").is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn check_virtual(path: &Path) -> Result<()> {
+    if let Ok(config) = lore_revision::repository::load_repository_config(path) {
+        ensure!(
+            !config.vfs_type().is_virtual(),
+            "veoveo lore requires an ordinary working tree"
+        );
+    }
+    Ok(())
+}
+
+fn environment(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn same_authority(first: &Url, second: &Url) -> bool {
+    // The native schemes have opaque URL origins, so compare their components.
+    first.scheme() == second.scheme()
+        && first.port() == second.port()
+        && first
+            .host_str()
+            .zip(second.host_str())
+            .is_some_and(|(first, second)| first.eq_ignore_ascii_case(second))
+}
+
+fn managed_remote() -> Option<Url> {
+    let url = Url::parse(&environment("VEOVEO_LORE_REMOTE")?).ok()?;
+    validate_remote(&url, true).ok()?;
+    Some(url)
+}
+
+fn run_native(
+    args: LoreArgs,
+    selected_hub: &Url,
+    json: bool,
+    interactive: bool,
+    headless: bool,
+) -> Result<()> {
+    lore::install_tls_profile()?;
+    ensure!(
+        !lore::will_use_service(),
+        "veoveo lore runs in-process; set LORE_USE_SERVICE=0 to turn off automatic service relaying"
+    );
+    let cwd = env::current_dir().context("find the current directory")?;
+    let working_directory = args
+        .repository_path
+        .map_or_else(|| cwd.clone(), |path| cwd.join(path));
+    let root = working_tree(&working_directory).unwrap_or_else(|| working_directory.clone());
+    let worktree_remote = lore_revision::repository::load_repository_config(&root)
+        .ok()
+        .and_then(|config| config.remote_url)
+        .and_then(|remote| Url::parse(&remote).ok());
+    let target = match &args.command {
+        LoreCommand::Login(login) => login
+            .remote
+            .clone()
+            .or(worktree_remote)
+            .or(args.lore_remote),
+        LoreCommand::Clone { source, .. } => Url::parse(source).ok(),
+        LoreCommand::Init { remote, .. } => remote.clone(),
+        _ => worktree_remote,
+    };
+    let access_token = environment("LORE_ACCESS_TOKEN");
+    let owner = environment("LORE_IDENTITY");
+    let same_managed_authority = target
+        .as_ref()
+        .zip(managed_remote().as_ref())
+        .is_some_and(|(target, configured)| same_authority(target, configured));
+    let opaque_reference = access_token
+        .as_deref()
+        .is_some_and(|token| token.starts_with("openshell:"));
+    let managed = same_managed_authority && access_token.is_some() && owner.is_some();
+    let auth_sensitive = matches!(
+        args.command,
+        LoreCommand::Login(_) | LoreCommand::Logout { .. }
+    );
+    let include_environment_credentials =
+        !auth_sensitive && (!opaque_reference || same_managed_authority);
+    let identity = if opaque_reference && same_managed_authority && !auth_sensitive {
+        owner.clone().or(args.identity)
+    } else {
+        args.identity
+    };
+    let mut globals = LoreGlobalArgs {
+        repository_path: path_value(&root)?,
+        working_directory: path_value(&working_directory)?,
+        identity_token: if include_environment_credentials && identity.is_none() {
+            environment("LORE_IDENTITY_TOKEN").into()
+        } else {
+            Default::default()
+        },
+        identity: identity.into(),
+        access_token: if include_environment_credentials {
+            access_token.clone().into()
+        } else {
+            Default::default()
+        },
+        ..Default::default()
+    };
+    globals
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let output = Output::default();
+    let events = output.callback(json);
+    let result = lore::runtime().block_on(async {
+        Ok::<_, anyhow::Error>(match args.command {
+            LoreCommand::Login(login) => {
+                check_virtual(Path::new(globals.repository_path()))?;
+                let remote =
+                    target.context("provide a native Lore URL or set VEOVEO_LORE_REMOTE")?;
+                validate_remote(&remote, matches!(remote.path(), "" | "/"))?;
+                let managed_identity = if managed {
+                    owner.zip(access_token)
+                } else {
+                    None
+                };
+                if opaque_reference {
+                    globals.identity = Default::default();
+                }
+                let mode = SignInMode {
+                    interactive,
+                    headless: headless || opaque_reference,
+                    json,
+                };
+                run_login(globals, &remote, login, managed_identity, &output, mode).await?
+            }
+            LoreCommand::Logout { issuer, user } => {
+                let issuer =
+                    logout_issuer(issuer, selected_hub, Path::new(globals.repository_path()))?;
+                if let Some(url) = &issuer {
+                    crate::check_http_origin(url)?;
+                }
+                check_virtual(Path::new(globals.repository_path()))?;
+                tokio::time::timeout(
+                    SIGN_IN_CHECK_TIMEOUT,
+                    auth::logout(
+                        globals,
+                        LoreAuthLogoutArgs {
+                            auth_url: issuer.map(|url| url.to_string()).into(),
+                            resource: Default::default(),
+                            user_id: user.into(),
+                        },
+                        events,
+                    ),
+                )
+                .await
+                .context("timed out signing out of native Lore")?
+            }
+            LoreCommand::Clone {
+                source,
+                directory,
+                revision,
+                branch,
+            } => {
+                let directory = cwd.join(directory.context("the Lore clone needs a destination")?);
+                check_virtual(&directory)?;
+                globals.repository_path = path_value(&directory)?;
+                repository::clone(
+                    globals,
+                    LoreRepositoryCloneArgs {
+                        repository_url: source.into(),
+                        revision: branch
+                            .map(|name| format!("{name}@latest"))
+                            .or(revision)
+                            .into(),
+                        use_shared_store: LoreSharedStoreMode::Disabled,
+                        ..Default::default()
+                    },
+                    events,
+                )
+                .await
+            }
+            LoreCommand::Init {
+                directory,
+                name,
+                remote,
+            } => {
+                let directory = cwd.join(directory);
+                check_virtual(&directory)?;
+                globals.repository_path = path_value(&directory)?;
+                if let Some(url) = &remote {
+                    validate_remote(url, false)?;
+                }
+                globals.offline = remote.is_none().into();
+                repository::create(
+                    globals,
+                    LoreRepositoryCreateArgs {
+                        repository_url: remote.map(|url| url.to_string()).or(name).into(),
+                        description: Default::default(),
+                        id: Default::default(),
+                        use_shared_store: LoreSharedStoreMode::Disabled,
+                        shared_store_path: Default::default(),
+                        vfs: Default::default(),
+                    },
+                    events,
+                )
+                .await
+            }
+            other => {
+                check_virtual(Path::new(globals.repository_path()))?;
+                let working_dir = PathBuf::from(
+                    globals
+                        .working_directory()
+                        .context("the working directory is missing")?,
+                );
+                run_working_tree(other, globals, &working_dir, events).await?
+            }
+        })
+    });
+    lore::shutdown();
+    output.finish(result?, json)
+}
+
+fn logout_issuer(issuer: Option<Url>, hub: &Url, worktree: &Path) -> Result<Option<Url>> {
+    if issuer.is_some() || working_tree(worktree).is_some() {
+        return Ok(issuer);
+    }
+    ensure!(
+        hub.as_str().trim_end_matches('/') != DEFAULT_HUB_ORIGIN,
+        "run from a Lore repository or select the sign-in to remove with --issuer or --hub"
+    );
+    Ok(Some(hub.join("/oauth")?))
+}
+
+async fn run_login(
+    mut globals: LoreGlobalArgs,
+    remote: &Url,
+    args: NativeLogin,
+    managed: Option<(String, String)>,
+    output: &Output,
+    mode: SignInMode,
+) -> Result<i32> {
+    if !args.reauthenticate {
+        let identity = tokio::time::timeout(SIGN_IN_CHECK_TIMEOUT, async {
+            if let Some((owner, token)) = managed {
+                globals.identity = owner.clone().into();
+                globals.access_token = token.into();
+                verify_native_session(globals.clone(), remote).await?;
+                return Ok::<_, anyhow::Error>(Some((owner, true)));
+            }
+            if let Some(identity) = stored_identity(&globals, remote).await? {
+                globals.identity = identity.clone().into();
+                verify_native_session(globals.clone(), remote).await?;
+                return Ok(Some((identity, false)));
+            }
+            Ok(None)
+        })
+        .await
+        .context("timed out verifying the native Lore sign-in")??;
+        if let Some((identity, managed)) = identity {
+            let label = if managed { " (managed)" } else { "" };
+            output
+                .state
+                .lock()
+                .expect("Lore output lock poisoned")
+                .record(
+                    mode.json,
+                    "identity",
+                    &json!({"id": identity, "managed": managed}),
+                    format_args!("Already signed in to Lore as {identity}{label}"),
+                );
+            return Ok(0);
+        }
+    }
+    if !mode.interactive {
+        return Err(SignInRequired::new(
+            "native Lore approval requires human input. Run veoveo --interactive lore login to sign in",
+        ).into());
+    }
+    tokio::time::timeout(
+        Duration::from_secs(args.timeout_seconds),
+        auth::login_interactive(
+            globals,
+            LoreAuthLoginInteractiveArgs {
+                remote_url: remote.as_str().into(),
+                no_browser: (args.no_browser || mode.headless).into(),
+                reuse_session: (args.reuse_session || !args.reauthenticate).into(),
+            },
+            output.callback(mode.json),
+        ),
+    )
+    .await
+    .context("timed out signing in to native Lore")
+}
+
+async fn verify_native_session(globals: LoreGlobalArgs, remote: &Url) -> Result<()> {
+    let probe = Output::default();
+    let status = repository::list(
+        globals,
+        LoreRepositoryListArgs {
+            url: remote.as_str().into(),
+        },
+        probe.callback(false),
+    )
+    .await;
+    probe
+        .finish(status, false)
+        .context("verify the native Lore sign-in")
+}
+
+async fn stored_identity(globals: &LoreGlobalArgs, remote: &Url) -> Result<Option<String>> {
+    let host = remote
+        .host_str()
+        .context("the native Lore server URL has no host")?;
+    let context = Arc::new(ExecutionContext::new_client(
+        globals.clone(),
+        EventDispatcher::new(None),
+    ));
+    let logins = LORE_CONTEXT
+        .scope(
+            context.clone(),
+            lore_credential::token_store::logins_accepted_by_domain(host),
+        )
+        .await;
+    if logins.is_empty() {
+        return Ok(None);
+    }
+    // Discovery is read-only. The issuer must match a stored session before sending
+    // any credential to this remote or reporting it as the current sign-in.
+    let (issuer, _) = LORE_CONTEXT
+        .scope(context, remote_auth_endpoint(remote.as_str()))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .context("find the native Lore issuer")?;
+    let requested = globals.identity().filter(|id| !id.is_empty());
+    for (stored_issuer, identities) in logins {
+        if stored_issuer.trim_end_matches('/') != issuer.url.trim_end_matches('/') {
+            continue;
+        }
+        for id in identities {
+            if requested.is_none_or(|requested| requested == id)
+                && valid_stored_session(globals.clone(), &issuer.url, &id).await
+            {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn valid_stored_session(globals: LoreGlobalArgs, issuer: &str, id: &str) -> bool {
+    let valid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = Arc::clone(&valid);
+    let status = auth::local_user_info(
+        globals,
+        LoreAuthLocalUserInfoArgs {
+            auth_endpoint: issuer.into(),
+            user_ids: LoreArray::from_vec(vec![id.into()]),
+            with_identity_token: 0,
+            with_access_token: 0,
+            with_claims: 0,
+        },
+        Some(Box::new(move |event| {
+            if let LoreEvent::AuthUserToken(data) = event {
+                session.store(
+                    data.session_valid != 0,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        })),
+    )
+    .await;
+    status == 0 && valid.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+async fn run_working_tree(
+    command: LoreCommand,
+    mut globals: LoreGlobalArgs,
+    working_dir: &Path,
+    events: LoreEventCallback,
+) -> Result<i32> {
+    Ok(match command {
+        LoreCommand::Status {
+            scan,
+            no_scan,
+            offline,
+            paths,
+        } => {
+            globals.offline = offline.into();
+            repository::status(
+                globals,
+                LoreRepositoryStatusArgs {
+                    staged: 1,
+                    scan: (scan || !no_scan).into(),
+                    check_dirty: 0,
+                    reset: 0,
+                    sync_point: 0,
+                    revision_only: 0,
+                    count: 0,
+                    paths: file_paths(working_dir, paths)?,
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Stage {
+            scan,
+            no_scan,
+            paths,
+        } => {
+            file::stage(
+                globals,
+                LoreFileStageArgs {
+                    paths: file_paths(working_dir, paths)?,
+                    case_change: 0,
+                    scan: (scan || !no_scan).into(),
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Commit { message, offline } => {
+            ensure!(
+                !message.trim().is_empty(),
+                "the commit message cannot be empty"
+            );
+            globals.offline = offline.into();
+            revision::commit(
+                globals,
+                LoreRevisionCommitArgs {
+                    message: message.into(),
+                    ..Default::default()
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Branch(BranchCommand::List { remote, archived }) => {
+            globals.remote = remote.into();
+            branch::list(
+                globals,
+                LoreBranchListArgs {
+                    archived: archived.into(),
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Branch(BranchCommand::Create { name, offline }) => {
+            globals.offline = offline.into();
+            branch::create(
+                globals,
+                LoreBranchCreateArgs {
+                    branch: name.into(),
+                    category: Default::default(),
+                    id: Default::default(),
+                    scope: Default::default(),
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Branch(BranchCommand::Switch {
+            name,
+            revision,
+            offline,
+        }) => {
+            globals.offline = offline.into();
+            branch::switch(
+                globals,
+                LoreBranchSwitchArgs {
+                    branch: name.into(),
+                    revision: revision.into(),
+                    reset: 0,
+                    bare: 0,
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Push { branch: name } => {
+            branch::push(
+                globals,
+                LoreBranchPushArgs {
+                    branch: name.into(),
+                    fast_forward_merge: 0,
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Sync {
+            revision: target,
+            reset,
+        } => {
+            revision::sync(
+                globals,
+                LoreRevisionSyncArgs {
+                    revision: target.into(),
+                    reset: reset.into(),
+                    ..Default::default()
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::Diff {
+            from,
+            to,
+            context,
+            paths,
+        } => {
+            file::diff(
+                globals,
+                LoreFileDiffArgs {
+                    paths: file_paths(working_dir, paths)?,
+                    source_revision: from.into(),
+                    target_revision: to.into(),
+                    diff3: 0,
+                    context_lines: context,
+                    ignore_whitespace_eol: 0,
+                    ignore_whitespace_inline: 0,
+                },
+                events,
+            )
+            .await
+        }
+        LoreCommand::History {
+            revision: start,
+            branch,
+            limit,
+        } => {
+            revision::history(
+                globals,
+                LoreRevisionHistoryArgs {
+                    revision: start.into(),
+                    branch: branch.into(),
+                    length: limit,
+                    ..Default::default()
+                },
+                events,
+            )
+            .await
+        }
+        _ => bail!("expected a Lore working-tree command"),
+    })
+}
+
+fn file_paths(cwd: &Path, paths: Vec<PathBuf>) -> Result<LoreArray<LoreString>> {
+    paths
+        .into_iter()
+        .map(|path| path_value(&cwd.join(path)))
+        .collect::<Result<Vec<_>>>()
+        .map(LoreArray::from_vec)
+}
+
+#[derive(Default)]
+struct Output {
+    state: Arc<Mutex<OutputState>>,
+}
+
+#[derive(Default)]
+struct OutputState {
+    events: Vec<Value>,
+    message: Option<String>,
+}
+
+impl Output {
+    fn callback(&self, json: bool) -> LoreEventCallback {
+        let state = Arc::clone(&self.state);
+        Some(Box::new(move |event| {
+            let mut state = state.lock().expect("Lore output lock poisoned");
+            match event {
+                LoreEvent::Complete(data) if data.status != 0 => {
+                    state.message = Some(data.error.message_with_trace());
+                }
+                LoreEvent::AuthUrl(data) => {
+                    eprintln!("Approve Lore sign-in at {}", data.url.as_str());
+                    if !data.user_code.is_empty() {
+                        eprintln!("Confirmation code {}", data.user_code.as_str());
+                    }
+                }
+                LoreEvent::AuthUserInfo(data) => {
+                    let identity = json!({"id": data.id, "name": data.name, "managed": false});
+                    state.record(
+                        json,
+                        "identity",
+                        &identity,
+                        format_args!("Signed in to Lore as {}", data.name.as_str()),
+                    );
+                }
+                LoreEvent::RepositoryCreate(data) => state.record(
+                    json,
+                    "repository",
+                    data,
+                    format_args!("Created {} at {}", data.id, data.path.as_str()),
+                ),
+                LoreEvent::RepositoryCloneEnd(data) => state.record(
+                    json,
+                    "clone",
+                    data,
+                    format_args!("Cloned {} at {}", data.branch.as_str(), data.revision),
+                ),
+                LoreEvent::RepositoryStatusRevision(data) => state.record(
+                    json,
+                    "head",
+                    data,
+                    format_args!(
+                        "{}  {}  #{}",
+                        data.branch_name.as_str(),
+                        data.revision,
+                        data.revision_number
+                    ),
+                ),
+                LoreEvent::RepositoryStatusFile(data) => state.record(
+                    json,
+                    "file",
+                    data,
+                    format_args!(
+                        "{} {:?}  {}",
+                        if data.flag_staged != 0 {
+                            "staged"
+                        } else {
+                            "working"
+                        },
+                        data.action,
+                        data.path.as_str()
+                    ),
+                ),
+                LoreEvent::FileStageFile(data) => state.record(
+                    json,
+                    "file",
+                    data,
+                    format_args!("{:?}  {}", data.action, data.path.as_str()),
+                ),
+                LoreEvent::RevisionCommitRevision(data) => state.record(
+                    json,
+                    "revision",
+                    data,
+                    format_args!("Committed {}  #{}", data.revision, data.revision_number),
+                ),
+                LoreEvent::RevisionSyncRevision(data) => state.record(
+                    json,
+                    "revision",
+                    data,
+                    format_args!("Synced {}  #{}", data.revision, data.revision_number),
+                ),
+                LoreEvent::RevisionHistoryEntry(data) => state.record(
+                    json,
+                    "revision",
+                    data,
+                    format_args!("{}  #{}", data.revision, data.revision_number),
+                ),
+                LoreEvent::FileDiff(data) => state.record(
+                    json,
+                    "diff",
+                    data,
+                    format_args!(
+                        "{}\n{}",
+                        data.path.as_str(),
+                        data.patch.as_str().trim_end_matches('\n')
+                    ),
+                ),
+                LoreEvent::BranchCreate(data) => state.record(
+                    json,
+                    "branch",
+                    data,
+                    format_args!(
+                        "Created and entered {}  {}",
+                        data.name.as_str(),
+                        data.latest
+                    ),
+                ),
+                LoreEvent::BranchListEntry(data) => state.record(
+                    json,
+                    "branch",
+                    data,
+                    format_args!(
+                        "{} {}  {}",
+                        if data.is_current != 0 { "*" } else { " " },
+                        data.name.as_str(),
+                        data.latest
+                    ),
+                ),
+                LoreEvent::BranchSwitchEnd(data) => state.record(
+                    json,
+                    "branch",
+                    data,
+                    format_args!(
+                        "Switched to {}  {}",
+                        data.branch.name.as_str(),
+                        data.branch.revision
+                    ),
+                ),
+                LoreEvent::BranchPush(data) => {
+                    // Show identifiers from this event, but leave the remote address off output.
+                    let result = json!({
+                        "repository": data.repository,
+                        "branch": data.branch_name,
+                        "localRevision": data.local_revision,
+                        "remoteRevision": data.remote_revision,
+                        "alreadyPushed": data.flag_already_pushed != 0
+                    });
+                    state.record(
+                        json,
+                        "branch",
+                        &result,
+                        format_args!("{}  {}", data.branch_name.as_str(), data.local_revision),
+                    );
+                }
+                _ => {}
+            }
+        }))
+    }
+
+    fn finish(self, status: i32, json: bool) -> Result<()> {
+        let state = self.state.lock().expect("Lore output lock poisoned");
+        if status != 0 {
+            let message = state
+                .message
+                .as_deref()
+                .unwrap_or("the Lore command failed");
+            bail!("Lore status {status}: {message}");
+        }
+        if json {
+            print_json(&json!({ "status": status, "events": state.events }))?;
+        }
+        Ok(())
+    }
+}
+
+impl OutputState {
+    fn record(
+        &mut self,
+        json: bool,
+        kind: &str,
+        data: &impl Serialize,
+        human: std::fmt::Arguments<'_>,
+    ) {
+        if json {
+            self.events.push(json!({ "kind": kind, "data": data }));
+        } else {
+            println!("{human}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_names_stay_inside_the_current_directory_and_urls_have_no_credentials() {
+        for name in ["", ".", "..", "nested/name", "nested\\name", "C:drive"] {
+            assert!(default_directory(name).is_err(), "{name:?}");
+        }
+        assert_eq!(
+            default_directory("Turbine model").unwrap(),
+            Path::new("Turbine model")
+        );
+        let base = Url::parse("grpcs://lore.example.test:41337").unwrap();
+        assert_eq!(
+            repository_url(&base, "abc").unwrap().as_str(),
+            "grpcs://lore.example.test:41337/abc"
+        );
+        assert!(repository_url(&base, "a/b").is_err());
+        let plain = Url::parse("grpc://192.0.2.1:41337").unwrap();
+        assert!(validate_remote(&plain, true).is_err());
+        let loopback = Url::parse("grpc://127.0.0.1:41337").unwrap();
+        assert!(validate_remote(&loopback, true).is_ok());
+        let credential = Url::parse("grpcs://user:secret@lore.example.test/repo").unwrap();
+        assert!(validate_remote(&credential, false).is_err());
+    }
+}

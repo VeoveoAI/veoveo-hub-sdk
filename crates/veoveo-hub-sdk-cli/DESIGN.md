@@ -235,8 +235,15 @@ when the child exits.
 A checkout records its private repository URL and the public Hub origin it came
 through. Before forwarding, the CLI checks both against independent Hub
 selection and discovery. It also checks the advertised native OIDC and
-token-exchange issuers before using native credentials. Offline commands stay
-local. A Computer uses its runtime's existing native connection.
+token-exchange issuers before using native credentials. The child holds the
+verified environment connection through the native command so Lore can reuse it.
+Cached sign-in checks use the verified native issuer to find the stored identity,
+then verify that identity with Lore. Issuer verification and sign-in verification
+each have a bounded deadline. Failures identify the phase and expose safe HTTP status or protocol
+categories. Set `VEOVEO_CLI_LORE_TIMINGS=1` to print phase timing and subsequent
+connection admission diagnostics to stderr. These diagnostics omit credentials,
+request URLs and response bodies. Offline commands stay local. A Computer uses
+its runtime's existing native connection.
 
 In a standalone CLI, `veoveo lore repositories` is an HTTPS
 `GET /lore/repositories` with the Hub bearer. It lists the repository IDs,

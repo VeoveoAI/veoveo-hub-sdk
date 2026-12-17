@@ -26,8 +26,13 @@ use lore_revision::{
     auth::login::remote_auth_endpoint, interface::ExecutionContext, relay::EventDispatcher,
     runtime::LORE_CONTEXT,
 };
+use lore_transport::{
+    auth::oidc::{self, discovery::DiscoveryError},
+    traits::Environment,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::{
@@ -234,6 +239,7 @@ struct SignInMode {
     interactive: bool,
     headless: bool,
     json: bool,
+    verified_issuer: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -830,9 +836,14 @@ fn run_native(
     let output = Output::default();
     let events = output.callback(json);
     let result = lore::runtime().block_on(async {
-        if let Some(worker) = &connection.worker {
-            verify_native_issuer(worker, globals.clone()).await?;
-        }
+        // Keep the verified environment alive so Lore can reuse its connection.
+        let (verified_issuer, _environment) = match &connection.worker {
+            Some(worker) => {
+                let (issuer, environment) = verify_native_issuer(worker, globals.clone()).await?;
+                (Some(issuer), Some(environment))
+            }
+            None => (None, None),
+        };
         Ok::<_, anyhow::Error>(match args.command {
             LoreCommand::Login(login) => {
                 check_virtual(Path::new(globals.repository_path()))?;
@@ -851,6 +862,7 @@ fn run_native(
                     interactive,
                     headless: headless || opaque_reference,
                     json,
+                    verified_issuer,
                 };
                 run_login(globals, &remote, login, managed_identity, &output, mode).await?
             }
@@ -890,7 +902,8 @@ fn run_native(
                 let directory = cwd.join(directory.context("the Lore clone needs a destination")?);
                 check_virtual(&directory)?;
                 globals.repository_path = path_value(&directory)?;
-                repository::clone(
+                let started = Instant::now();
+                let status = repository::clone(
                     globals,
                     LoreRepositoryCloneArgs {
                         repository_url: source.into(),
@@ -903,7 +916,13 @@ fn run_native(
                     },
                     events,
                 )
-                .await
+                .await;
+                native_transport::record_timing(
+                    "native Lore clone",
+                    started,
+                    if status == 0 { "ok" } else { "failed" },
+                );
+                status
             }
             LoreCommand::Init {
                 directory,
@@ -961,24 +980,25 @@ fn run_native(
 async fn verify_native_issuer(
     worker: &native_transport::Worker,
     globals: LoreGlobalArgs,
-) -> Result<()> {
+) -> Result<(String, Arc<dyn Environment>)> {
     let context = Arc::new(ExecutionContext::new_client(
         globals,
         EventDispatcher::new(None),
     ));
-    let check = LORE_CONTEXT.scope(context, async {
+    let deadline = Instant::now() + SIGN_IN_CHECK_TIMEOUT;
+    let read_environment = LORE_CONTEXT.scope(context, async {
         let (url, protocol) = lore_transport::parse(worker.target.endpoint.as_str())
             .map_err(|_| anyhow::anyhow!("read the Hub's advertised native Lore endpoint"))?;
         let environment = protocol
             .environment(std::sync::Weak::new(), url.as_str())
             .await
             .map_err(|_| {
-                anyhow::anyhow!("read the native Lore environment through the selected Hub")
+                anyhow::anyhow!("could not connect to the native Lore environment through the selected Hub; retry or check the Hub with veoveo doctor")
             })?;
         let config = environment
             .get()
             .await
-            .map_err(|_| anyhow::anyhow!("read the native Lore authentication settings"))?;
+            .map_err(|_| anyhow::anyhow!("the native Lore environment did not provide authentication settings; check the Hub with veoveo doctor"))?;
         let oidc = config
             .oidc
             .context("the native Lore server does not advertise the selected Hub's OIDC issuer")?;
@@ -991,12 +1011,18 @@ async fn verify_native_issuer(
                     .is_none_or(|issuer| issuer.trim_end_matches('/') == expected),
             "the native Lore authentication issuer differs from the selected Hub's discovery"
         );
-        let discovery =
-            lore_transport::auth::oidc::discovery::discover(worker.target.issuer.as_str())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!("discover the selected Hub's native Lore OIDC endpoints")
-                })?;
+        Ok((oidc, environment))
+    });
+    let (native_oidc, environment) = native_transport::phase(
+        deadline,
+        "native Lore environment discovery",
+        read_environment,
+    )
+    .await?;
+    native_transport::phase(deadline, "native Lore OIDC discovery", async {
+        let discovery = oidc::discovery::discover(&native_oidc.issuer)
+            .await
+            .map_err(oidc_discovery_error)?;
         for endpoint in [
             Some(discovery.token_endpoint.as_str()),
             discovery.device_authorization_endpoint.as_deref(),
@@ -1013,11 +1039,29 @@ async fn verify_native_issuer(
                 "a native Lore OIDC endpoint is outside the selected Hub's origin"
             );
         }
-        Ok(())
-    });
-    tokio::time::timeout(SIGN_IN_CHECK_TIMEOUT, check)
-        .await
-        .context("timed out verifying the native Lore authentication issuer")?
+        Ok((oidc::endpoint(&native_oidc.issuer), environment))
+    })
+    .await
+}
+
+fn oidc_discovery_error(error: DiscoveryError) -> anyhow::Error {
+    let reason = match error {
+        DiscoveryError::Status { status, .. } => format!("returned HTTP {status}"),
+        DiscoveryError::Request { source, .. } => native_transport::http_failure(&source).into(),
+        DiscoveryError::InvalidIssuer | DiscoveryError::InsecureIssuer { .. } => {
+            "has an invalid or insecure issuer".into()
+        }
+        DiscoveryError::CrossOriginRedirect { .. } => "redirected outside the selected Hub".into(),
+        DiscoveryError::Oversized { .. } => "returned oversized provider metadata".into(),
+        DiscoveryError::IssuerMismatch { .. } => "returned metadata for a different issuer".into(),
+        DiscoveryError::InsecureEndpoint { .. } => "returned an insecure endpoint".into(),
+        DiscoveryError::Malformed { .. } => "returned malformed provider metadata".into(),
+        DiscoveryError::Client { .. } => "could not initialize the HTTPS client".into(),
+        DiscoveryError::Task { .. } => "request could not finish".into(),
+    };
+    anyhow::anyhow!(
+        "native Lore OIDC discovery {reason}; retry or check the Hub with veoveo doctor"
+    )
 }
 
 fn logout_issuer(issuer: Option<Url>, hub: Option<&Url>, worktree: &Path) -> Result<Option<Url>> {
@@ -1039,23 +1083,30 @@ async fn run_login(
     mode: SignInMode,
 ) -> Result<i32> {
     if !args.reauthenticate {
-        let identity = tokio::time::timeout(SIGN_IN_CHECK_TIMEOUT, async {
-            if let Some((owner, token)) = managed {
-                globals.identity = owner.clone().into();
-                globals.access_token = token.into();
-                verify_native_session(globals.clone(), remote).await?;
-                return Ok::<_, anyhow::Error>(Some((owner, true)));
-            }
-            if let Some(identity) = stored_identity(&globals, remote).await? {
+        let deadline = Instant::now() + SIGN_IN_CHECK_TIMEOUT;
+        let identity = if let Some((owner, token)) = managed {
+            globals.identity = owner.clone().into();
+            globals.access_token = token.into();
+            Some((owner, true))
+        } else {
+            native_transport::phase(
+                deadline,
+                "native Lore stored sign-in lookup",
+                stored_identity(&globals, remote, mode.verified_issuer.as_deref()),
+            )
+            .await?
+            .map(|identity| {
                 globals.identity = identity.clone().into();
-                verify_native_session(globals.clone(), remote).await?;
-                return Ok(Some((identity, false)));
-            }
-            Ok(None)
-        })
-        .await
-        .context("timed out verifying the native Lore sign-in")??;
+                (identity, false)
+            })
+        };
         if let Some((identity, managed)) = identity {
+            native_transport::phase(
+                deadline,
+                "native Lore sign-in verification (repository listing)",
+                verify_native_session(globals.clone(), remote),
+            )
+            .await?;
             let label = if managed { " (managed)" } else { "" };
             output
                 .state
@@ -1092,21 +1143,26 @@ async fn run_login(
 }
 
 async fn verify_native_session(globals: LoreGlobalArgs, remote: &Url) -> Result<()> {
-    let probe = Output::default();
     let status = repository::list(
         globals,
         LoreRepositoryListArgs {
             url: remote.as_str().into(),
         },
-        probe.callback(false),
+        None,
     )
     .await;
-    probe
-        .finish(status, false)
-        .context("verify the native Lore sign-in")
+    ensure!(
+        status == 0,
+        "native Lore sign-in verification failed during repository listing (Lore status {status}); retry or check the Hub with veoveo doctor"
+    );
+    Ok(())
 }
 
-async fn stored_identity(globals: &LoreGlobalArgs, remote: &Url) -> Result<Option<String>> {
+async fn stored_identity(
+    globals: &LoreGlobalArgs,
+    remote: &Url,
+    verified_issuer: Option<&str>,
+) -> Result<Option<String>> {
     let host = remote
         .host_str()
         .context("the native Lore server URL has no host")?;
@@ -1125,19 +1181,29 @@ async fn stored_identity(globals: &LoreGlobalArgs, remote: &Url) -> Result<Optio
     }
     // Discovery is read-only. The issuer must match a stored session before sending
     // any credential to this remote or reporting it as the current sign-in.
-    let (issuer, _) = LORE_CONTEXT
-        .scope(context, remote_auth_endpoint(remote.as_str()))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))
-        .context("find the native Lore issuer")?;
+    let issuer = match verified_issuer {
+        Some(issuer) => issuer.to_owned(),
+        None => {
+            LORE_CONTEXT
+                .scope(context, remote_auth_endpoint(remote.as_str()))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "could not discover the native Lore issuer for the stored sign-in"
+                    )
+                })?
+                .0
+                .url
+        }
+    };
     let requested = globals.identity().filter(|id| !id.is_empty());
     for (stored_issuer, identities) in logins {
-        if stored_issuer.trim_end_matches('/') != issuer.url.trim_end_matches('/') {
+        if stored_issuer.trim_end_matches('/') != issuer.trim_end_matches('/') {
             continue;
         }
         for id in identities {
             if requested.is_none_or(|requested| requested == id)
-                && valid_stored_session(globals.clone(), &issuer.url, &id).await
+                && valid_stored_session(globals.clone(), &issuer, &id).await
             {
                 return Ok(Some(id));
             }
@@ -1615,6 +1681,30 @@ impl OutputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oidc_diagnostics_classify_failures_without_printing_provider_data() {
+        for (error, expected) in [
+            (
+                DiscoveryError::Status {
+                    issuer: "https://example.test/private".into(),
+                    status: 429,
+                },
+                "returned HTTP 429",
+            ),
+            (
+                DiscoveryError::IssuerMismatch {
+                    expected: "https://example.test/private".into(),
+                    actual: "https://other.test/untrusted".into(),
+                },
+                "returned metadata for a different issuer",
+            ),
+        ] {
+            let diagnostic = format!("{:?}", oidc_discovery_error(error));
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+            assert!(!diagnostic.contains(".test"), "{diagnostic}");
+        }
+    }
 
     #[test]
     fn clone_names_stay_inside_the_current_directory_and_urls_have_no_credentials() {

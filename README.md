@@ -75,6 +75,10 @@ The first Lore sign-in uses the installation's native approval flow. Later comma
 reuse that session. In a Veoveo Computer the runtime supplies its native Lore
 connection and credentials.
 
+`veoveo lore repositories` lists access through the Hub's catalog and
+`veoveo lore clone` transfers files and revisions over a native gRPC stream through the Hub's WebSocket.
+See the [native transport sequence](crates/veoveo-hub-sdk-cli/DESIGN.md#native-transport-through-hub).
+
 ```sh
 veoveo --interactive lore login
 veoveo lore clone demo
@@ -87,6 +91,9 @@ veoveo lore push
 veoveo factory status
 veoveo factory logs
 ```
+
+Set `VEOVEO_CLI_LORE_TIMINGS=1` to include native connection and sign-in phase
+durations on stderr.
 
 Use `veoveo lore push --wait` when the branch serves a Factory instance under an
 existing watch. It waits for the exact pushed revision to serve. A plain `lore push`

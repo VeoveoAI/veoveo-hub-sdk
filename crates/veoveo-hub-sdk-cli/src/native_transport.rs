@@ -2,6 +2,7 @@
 use std::{
     env,
     fs::{self, OpenOptions},
+    future::Future,
     io::{self, Read as _, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -17,7 +18,7 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
@@ -43,6 +44,67 @@ const MAX_CONNECTIONS: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub async fn phase<T>(
+    deadline: Instant,
+    name: &'static str,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let started = Instant::now();
+    let result = timeout_at(deadline, work).await;
+    let outcome = match &result {
+        Ok(Ok(_)) => "ok",
+        Ok(Err(_)) => "failed",
+        Err(_) => "timed out",
+    };
+    record_timing(name, started, outcome);
+    result.with_context(|| format!("timed out during {name}"))?
+}
+
+pub fn record_timing(name: &str, started: Instant, outcome: &str) {
+    if timings_enabled() {
+        eprintln!(
+            "veoveo lore: {name} {outcome} ({} ms)",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+fn timings_enabled() -> bool {
+    env::var_os("VEOVEO_CLI_LORE_TIMINGS").is_some_and(|value| value == "1")
+}
+
+pub fn http_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "request timed out";
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        if error.is::<rustls::Error>() {
+            return "could not establish a verified TLS connection";
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<rustls::Error>())
+            {
+                return "could not establish a verified TLS connection";
+            }
+            match error.kind() {
+                io::ErrorKind::ConnectionRefused => return "connection was refused",
+                io::ErrorKind::ConnectionReset => return "connection was reset",
+                io::ErrorKind::TimedOut => return "connection timed out",
+                _ => {}
+            }
+        }
+        cause = error.source();
+    }
+    if error.is_connect() {
+        "could not connect"
+    } else {
+        "request or response could not be completed"
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -127,10 +189,15 @@ impl Tunnel {
             .bearer_auth(bearer.expose())
             .send()
             .await
-            .context("discover the selected Hub's native Lore transport")?;
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Hub Lore transport discovery {}; retry or check the Hub with veoveo doctor",
+                    http_failure(&error)
+                )
+            })?;
         ensure!(
             response.status().is_success(),
-            "Hub Lore discovery returned HTTP {}",
+            "Hub Lore transport discovery returned HTTP {}; check the Hub with veoveo doctor",
             response.status().as_u16()
         );
         let mut tags = response.headers().get_all(header::ETAG).iter();
@@ -141,7 +208,12 @@ impl Tunnel {
             .context("Hub Lore discovery did not return one strong target ETag")?
             .clone();
         let mut body = Vec::new();
-        while let Some(part) = response.chunk().await.context("read Hub Lore discovery")? {
+        while let Some(part) = response.chunk().await.map_err(|error| {
+            anyhow::anyhow!(
+                "could not read Hub Lore transport discovery: {}",
+                http_failure(&error)
+            )
+        })? {
             ensure!(
                 body.len() + part.len() <= 8192,
                 "Hub Lore discovery exceeded its size limit"
@@ -176,77 +248,95 @@ impl Tunnel {
         })
     }
 
-    async fn open(&self) -> Result<WebSocket> {
-        timeout(SIGN_IN_CHECK_TIMEOUT, async {
-            let bearer = self.client.hub_bearer().await?;
-            let mut request = self
-                .url
-                .as_str()
-                .into_client_request()
-                .context("form Hub Lore upgrade")?;
-            let mut authorization = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))?;
-            authorization.set_sensitive(true);
-            request
-                .headers_mut()
-                .insert(header::AUTHORIZATION, authorization);
-            request
-                .headers_mut()
-                .insert(header::IF_MATCH, self.etag.clone());
-            request.headers_mut().insert(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static(PROTOCOL),
-            );
-            let socket = match self.connect {
-                Some(address) => TcpStream::connect(address).await,
-                None => {
-                    let host = self
-                        .url
-                        .host_str()
-                        .context("the selected Hub has no hostname")?
-                        .trim_start_matches('[')
-                        .trim_end_matches(']');
-                    let port = self
-                        .url
-                        .port_or_known_default()
-                        .context("the selected Hub has no port")?;
-                    TcpStream::connect((host, port)).await
-                }
-            }
-            .context("connect to the selected Hub for native Lore")?;
-            socket.set_nodelay(true)?;
-            let limit = WebSocketConfig::default()
-                .read_buffer_size(FRAME_SIZE)
-                .write_buffer_size(0)
-                .max_write_buffer_size(2 * FRAME_SIZE)
-                .max_frame_size(Some(FRAME_SIZE))
-                .max_message_size(Some(FRAME_SIZE));
-            let (socket, answer) =
-                client_async_tls_with_config(request, socket, Some(limit), Some(self.tls.clone()))
-                    .await
-                    .map_err(upgrade_error)?;
-            ensure!(
-                answer
-                    .headers()
-                    .get(header::SEC_WEBSOCKET_PROTOCOL)
-                    .is_some_and(|value| value == PROTOCOL),
-                "the selected Hub did not negotiate the native Lore protocol"
-            );
-            Ok(socket)
-        })
+    async fn open(&self, phase_name: &'static str) -> Result<WebSocket> {
+        phase(
+            Instant::now() + SIGN_IN_CHECK_TIMEOUT,
+            phase_name,
+            self.connect_websocket(),
+        )
         .await
-        .context("timed out opening the Hub's Lore transport")?
+    }
+
+    async fn connect_websocket(&self) -> Result<WebSocket> {
+        let bearer = self.client.hub_bearer().await.map_err(|_| {
+            anyhow::anyhow!(
+                "could not obtain the Hub credential for native Lore; check it with veoveo login"
+            )
+        })?;
+        let mut request = self
+            .url
+            .as_str()
+            .into_client_request()
+            .context("form Hub Lore upgrade")?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))?;
+        authorization.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, authorization);
+        request
+            .headers_mut()
+            .insert(header::IF_MATCH, self.etag.clone());
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(PROTOCOL),
+        );
+        let socket = match self.connect {
+            Some(address) => TcpStream::connect(address).await,
+            None => {
+                let host = self
+                    .url
+                    .host_str()
+                    .context("the selected Hub has no hostname")?
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let port = self
+                    .url
+                    .port_or_known_default()
+                    .context("the selected Hub has no port")?;
+                TcpStream::connect((host, port)).await
+            }
+        }
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "could not connect to the selected Hub for native Lore; check the Hub connection"
+            )
+        })?;
+        socket
+            .set_nodelay(true)
+            .map_err(|_| anyhow::anyhow!("could not configure the Hub Lore connection"))?;
+        let limit = WebSocketConfig::default()
+            .read_buffer_size(FRAME_SIZE)
+            .write_buffer_size(0)
+            .max_write_buffer_size(2 * FRAME_SIZE)
+            .max_frame_size(Some(FRAME_SIZE))
+            .max_message_size(Some(FRAME_SIZE));
+        let (socket, answer) =
+            client_async_tls_with_config(request, socket, Some(limit), Some(self.tls.clone()))
+                .await
+                .map_err(upgrade_error)?;
+        ensure!(
+            answer
+                .headers()
+                .get(header::SEC_WEBSOCKET_PROTOCOL)
+                .is_some_and(|value| value == PROTOCOL),
+            "the selected Hub did not negotiate the native Lore protocol"
+        );
+        Ok(socket)
     }
 }
 
 pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
-    let tunnel = timeout(SIGN_IN_CHECK_TIMEOUT, Tunnel::discover(access))
-        .await
-        .context("timed out discovering the Hub's Lore transport")??;
+    let tunnel = phase(
+        Instant::now() + SIGN_IN_CHECK_TIMEOUT,
+        "Hub Lore transport discovery",
+        Tunnel::discover(access),
+    )
+    .await?;
     for remote in expected {
         require_recipient(remote, &tunnel.worker.target.endpoint)?;
     }
     // Admit the target before spawning the child. No child can write JSON on an upgrade failure.
-    let mut first = Some(tunnel.open().await?);
+    let mut first = Some(tunnel.open("initial Hub Lore WebSocket upgrade").await?);
     let directory = tempfile::Builder::new()
         .prefix("vl")
         .tempdir()
@@ -256,6 +346,7 @@ pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
         .listen(0o600)?
         .into_async()?;
     let program = env::current_exe().context("find the Veoveo executable")?;
+    let child_started = Instant::now();
     let mut child = tokio::process::Command::new(program)
         .args(env::args_os().skip(1))
         .env(WORKER_ENV, serde_json::to_string(&tunnel.worker)?)
@@ -284,9 +375,16 @@ pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
                 let request = tunnel.clone();
                 forwards.spawn(async move {
                     if let Some(websocket) = initial {
+                        record_timing("first native Lore socket connection", child_started, "accepted");
                         forward(local, websocket).await;
-                    } else if let Ok(websocket) = request.open().await {
-                        forward(local, websocket).await;
+                    } else {
+                        match request.open("subsequent Hub Lore WebSocket upgrade").await {
+                            Ok(websocket) => forward(local, websocket).await,
+                            Err(error) if timings_enabled() => {
+                                eprintln!("veoveo lore: subsequent connection failed: {error}");
+                            }
+                            Err(_) => {}
+                        }
                     }
                 });
             }
@@ -320,11 +418,46 @@ fn upgrade_error(error: WebSocketError) -> anyhow::Error {
                 "the selected Hub changed its native Lore target; run the command again"
             )
         }
+        WebSocketError::Http(response)
+            if response.status() == StatusCode::PRECONDITION_REQUIRED =>
+        {
+            anyhow::anyhow!(
+                "the selected Hub did not accept the native Lore target precondition; check the Hub and Veoveo versions"
+            )
+        }
+        WebSocketError::Http(response)
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) =>
+        {
+            anyhow::anyhow!(
+                "Hub Lore upgrade returned HTTP {}; verify this Hub session with veoveo login",
+                response.status().as_u16()
+            )
+        }
         WebSocketError::Http(response) => anyhow::anyhow!(
-            "Hub Lore upgrade returned HTTP {}",
+            "Hub Lore upgrade returned HTTP {}; retry or check the Hub with veoveo doctor",
             response.status().as_u16()
         ),
-        _ => anyhow::anyhow!("could not open the secure Hub Lore WebSocket"),
+        WebSocketError::Io(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<rustls::Error>()) =>
+        {
+            anyhow::anyhow!(
+                "could not establish TLS for the Hub Lore WebSocket; check the selected Hub's certificate"
+            )
+        }
+        WebSocketError::Tls(_) => anyhow::anyhow!(
+            "could not establish TLS for the Hub Lore WebSocket; check the selected Hub's certificate"
+        ),
+        WebSocketError::Io(_) => anyhow::anyhow!(
+            "the Hub connection failed during the Lore WebSocket upgrade; retry or check the Hub with veoveo doctor"
+        ),
+        _ => anyhow::anyhow!(
+            "the Hub Lore WebSocket did not complete a valid upgrade; check the Hub with veoveo doctor"
+        ),
     }
 }
 
@@ -470,5 +603,35 @@ pub fn bind(root: &Path, hub: &Url) -> Result<()> {
             require_bound_hub(root, hub)
         }
         Err(_) => bail!("could not record the checkout's Hub binding"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::Response;
+
+    #[test]
+    fn upgrade_diagnostics_report_status_without_headers_or_body() {
+        let response = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(header::SET_COOKIE, "private-header=value")
+            .body(Some(b"private body".to_vec()))
+            .unwrap();
+        let diagnostic = format!(
+            "{:?}",
+            upgrade_error(WebSocketError::Http(Box::new(response)))
+        );
+        assert!(diagnostic.contains("HTTP 403"));
+        assert!(diagnostic.contains("veoveo login"));
+        assert!(!diagnostic.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn a_phase_names_its_operation_at_the_shared_deadline() {
+        let error = phase::<()>(Instant::now(), "fixture phase", std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "timed out during fixture phase");
     }
 }

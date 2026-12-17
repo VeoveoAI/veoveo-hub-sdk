@@ -1,4 +1,4 @@
-use std::{io::IsTerminal as _, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{io::IsTerminal as _, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand};
@@ -13,7 +13,7 @@ use veoveo_hub_sdk::{
 };
 use veoveo_hub_sdk_cli::{
     agent::{self, Limits, Step, Stop},
-    grant::{GrantStore, LOGIN, SignInUnavailable},
+    grant::{GrantStore, SignInUnavailable, login_command},
     hub::{HubAccess, HubAuthentication, USER_AGENT},
     model::ChatModel,
     sign_in::{self, Revocation, SignIn, SignedOut},
@@ -28,7 +28,11 @@ const SIGN_IN_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Work with a Veoveo installation and its Lore repositories.
 #[derive(Parser)]
-#[command(name = "veoveo", version)]
+#[command(
+    name = "veoveo",
+    version,
+    after_help = "Examples:\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo factory list\n  veoveo --non-interactive --json factory list"
+)]
 struct Cli {
     #[command(flatten)]
     hub: HubArgs,
@@ -38,14 +42,9 @@ struct Cli {
 
 #[derive(Args)]
 struct HubArgs {
-    /// The Hub's public origin, as tokens name it.
-    #[arg(
-        long,
-        env = "VEOVEO_CLI_HUB",
-        default_value = DEFAULT_HUB_ORIGIN,
-        global = true
-    )]
-    hub: Url,
+    /// The Hub's public origin. Standalone commands can reuse one saved origin for the profile.
+    #[arg(long, env = "VEOVEO_CLI_HUB", global = true)]
+    hub: Option<Url>,
     /// The address the Hub's host reaches, such as 127.0.0.1:8080 on a host where a
     /// local installation publishes its edge.
     #[arg(long, env = "VEOVEO_CLI_CONNECT", global = true)]
@@ -208,25 +207,29 @@ struct AskArgs {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    veoveo_hub_sdk::tls::install()?;
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_errors = cli.hub.json;
-    let result = execute(cli).await;
-    if json_errors
-        && let Err(error) = &result
-        && !error.is::<ReportedError>()
-    {
+    let result = match veoveo_hub_sdk::tls::install() {
+        Ok(()) => execute(cli).await,
+        Err(error) => Err(error.into()),
+    };
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if !json_errors {
+        eprintln!("Error: {error:?}");
+    } else if !error.is::<ReportedError>() {
         let code = if error.is::<SignInRequired>() || error.is::<SignInUnavailable>() {
             "sign_in_required"
         } else {
             "command_failed"
         };
-        print_json(
-            &serde_json::json!({"status": 1, "error": {"code": code, "message": error.to_string()}}),
-        )?;
+        let error =
+            serde_json::json!({"status": 1, "error": {"code": code, "message": error.to_string()}});
+        println!("{error}");
     }
-    result
+    ExitCode::FAILURE
 }
 
 async fn execute(cli: Cli) -> Result<()> {
@@ -305,12 +308,46 @@ impl HubArgs {
     }
 
     fn with(&self, authentication: HubAuthentication) -> Result<HubAccess> {
+        let profile = HubProfileId::parse(&self.profile)?;
+        let hub = match (&self.hub, &authentication) {
+            (Some(hub), _) => hub.clone(),
+            (None, HubAuthentication::StoredGrant { grants }) => {
+                Self::saved_origin(grants, &profile)?
+            }
+            (None, _) => Url::parse(DEFAULT_HUB_ORIGIN).expect("the internal Hub origin is valid"),
+        };
         Ok(HubAccess {
-            hub: self.hub.clone(),
+            hub,
             connect: self.connect,
             authentication,
-            profile: HubProfileId::parse(&self.profile)?,
+            profile,
         })
+    }
+
+    fn saved_origin(grants: &GrantStore, profile: &HubProfileId) -> Result<Url> {
+        let origins = grants.saved_origins(profile)?;
+        match origins.as_slice() {
+            [hub] => Ok(hub.clone()),
+            [] => {
+                let example =
+                    Url::parse("https://veoveo.example.com").expect("the example origin is valid");
+                Err(SignInRequired::new(format!(
+                    "no Hub origin is configured for profile {profile}; specify your Hub with --hub. To sign in, run `{}` with your Hub's public origin",
+                    login_command(&example, profile),
+                )).into())
+            }
+            _ => {
+                let mut choices: Vec<_> = origins
+                    .iter()
+                    .map(|hub| hub.origin().ascii_serialization())
+                    .collect();
+                choices.sort_unstable();
+                Err(anyhow!(
+                    "multiple Hub origins are saved for profile {profile}: {}; choose one with --hub or VEOVEO_CLI_HUB",
+                    choices.join(", ")
+                ))
+            }
+        }
     }
 
     fn grants(&self) -> Result<GrantStore> {
@@ -335,20 +372,28 @@ impl HubArgs {
 async fn login(hub: &HubArgs, args: LoginArgs) -> Result<()> {
     let managed = hub.bearer_env.is_some();
     let interactive = hub.allows_interactive_login();
+    let (access, grants) = if managed {
+        (hub.access()?, None)
+    } else {
+        let (access, grants) = hub.grant_access()?;
+        (access, Some(grants))
+    };
+    let origin = access.hub.origin().ascii_serialization();
     if args.reauthenticate && (!interactive || managed) {
         return Err(SignInRequired::new(if managed {
-            "the runtime manages this Hub session. Run veoveo login to verify it"
+            format!(
+                "the runtime manages the Hub sign-in at {origin}; use `veoveo login` to verify it"
+            )
         } else {
-            "fresh Hub approval requires human input. Run veoveo --interactive login --reauthenticate"
-        }).into());
+            format!(
+                "fresh approval for {origin} requires human input; run `{} --reauthenticate`",
+                login_command(&access.hub, &access.profile)
+            )
+        })
+        .into());
     }
     if !args.reauthenticate {
         let check = tokio::time::timeout(SIGN_IN_CHECK_TIMEOUT, async {
-            let access = if managed {
-                hub.access()?
-            } else {
-                hub.grant_access()?.0
-            };
             access.client().await?.tools().await?;
             Ok::<_, anyhow::Error>(())
         })
@@ -357,35 +402,32 @@ async fn login(hub: &HubArgs, args: LoginArgs) -> Result<()> {
             Ok(Ok(())) => {
                 if hub.json {
                     return print_json(
-                        &serde_json::json!({"status": 0, "managed": managed, "profile": hub.profile, "hub": hub.hub}),
+                        &serde_json::json!({"status": 0, "managed": managed, "profile": access.profile, "hub": access.hub}),
                     );
                 }
                 let kind = if managed { " (managed)" } else { "" };
                 println!(
                     "Already signed in to {} for {}{kind}",
-                    hub.hub.origin().ascii_serialization(),
-                    hub.profile
+                    origin, access.profile
                 );
                 return Ok(());
             }
             Ok(Err(error)) if managed => {
-                return Err(error.context("verify the runtime's Hub sign-in"));
+                return Err(error.context(format!("verify the runtime's Hub sign-in at {origin}")));
             }
             Ok(Err(error)) if !error.is::<SignInUnavailable>() => {
-                return Err(error.context("verify the stored Hub sign-in"));
+                return Err(error);
             }
-            Ok(Err(error)) if !interactive => {
-                let explanation = error
-                    .to_string()
-                    .replace(LOGIN, "run `veoveo --interactive login`");
-                return Err(SignInRequired::new(explanation).into());
+            Ok(Err(error)) if !interactive => return Err(error),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("timed out verifying the Hub sign-in at {origin}"));
             }
-            Err(error) => return Err(error).context("timed out verifying the Hub sign-in"),
             Ok(Err(_)) => {}
         }
     }
 
-    let (access, grants) = hub.grant_access()?;
+    let grants = grants.expect("interactive sign-in uses a personal grant store");
     let request = SignIn {
         client: OAuthClientId::parse(&args.client)?,
         redirect_uri: args.redirect_uri,
@@ -406,7 +448,6 @@ async fn login(hub: &HubArgs, args: LoginArgs) -> Result<()> {
     )
     .await
     .context("timed out signing in to the Hub")??;
-    let origin = access.hub.origin().ascii_serialization();
     if hub.json {
         return print_json(
             &serde_json::json!({"status": 0, "managed": false, "profile": access.profile, "hub": origin}),
@@ -795,8 +836,15 @@ mod tests {
 
     #[test]
     fn without_keys_or_an_environment_bearer_commands_use_the_stored_grant() {
-        let cli =
-            Cli::try_parse_from(["veoveo-hub-sdk-cli", "--grants", "/grants", "tools"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "veoveo-hub-sdk-cli",
+            "--hub",
+            "https://veoveo.example.com",
+            "--grants",
+            "/grants",
+            "tools",
+        ])
+        .unwrap();
         assert!(matches!(cli.hub.access().unwrap().authentication,
             HubAuthentication::StoredGrant { grants } if grants.directory() == std::path::Path::new("/grants")));
         let cli = Cli::try_parse_from([

@@ -46,8 +46,10 @@ tests drive the same modules against a running installation.
 | `tasks get <task-id>` | Reads a Task by its identifier through `tasks/get` and prints its status, its status message and, once it ended, its result or error; an identifier the Hub refuses, such as another person's Task or an unknown one, prints the refusal and exits with a failure status |
 | `tasks cancel <task-id>` | Requests the Task's cancellation through `tasks/cancel`, then prints its status as `tasks get` does; a refused identifier is printed and fails the same way |
 
-Global flags name the Hub and the caller. `--hub` is the Hub's public origin
-(default `http://vv-hub.internal:8080`), which tokens and assertions name. `--keys`
+Global flags name the Hub and the caller. `--hub` takes precedence over
+`VEOVEO_CLI_HUB` and names the Hub's public origin, which tokens and assertions name.
+With a caller key or a runtime bearer, the default remains `http://vv-hub.internal:8080`.
+`--keys`
 is the directory holding the caller's ML-DSA-87 key `<caller>.pem`, and `--caller` the
 OAuth client to act as (default `acceptance-member`). `--connect` sends requests for the
 origin's host to another socket address while each request keeps the origin's name, so
@@ -71,22 +73,27 @@ anything, each saying that it does not apply and naming the variable: the runtim
 signs the caller in, renews and revokes the credential and runs its own agent, so the
 CLI has no grant to store or revoke and no chat model. With a runtime credential, `login` verifies the existing session. See [In A Computer](#in-a-computer).
 
-With neither `--keys` nor `--bearer-env`, a command acts as the person whose grant
-`login` stored for the `--hub` origin and `--profile`. `--grants` (or
+With neither `--keys` nor `--bearer-env`, a Hub-backed command acts as the person
+whose grant `login` stored for the selected origin and `--profile`. When no origin
+is configured, it uses the single origin with a saved grant for that profile, even
+if the grant has expired. First sign-in and profiles with more than one saved
+origin require an explicit Hub origin. The internal service default is reserved
+for caller keys and runtime bearers. `--grants` (or
 `VEOVEO_CLI_GRANT_DIRECTORY`) names the directory of grants, by default
 `$XDG_CONFIG_HOME/veoveo-hub-sdk-cli/grants`, or `~/.config/veoveo-hub-sdk-cli/grants`
 when `XDG_CONFIG_HOME` names no absolute directory. `login` and `logout` act on that
 directory whatever `--keys` says:
 
 ```sh
-veoveo --hub https://veoveo.example.com login
-veoveo --hub https://veoveo.example.com tools
-veoveo --hub https://veoveo.example.com logout
+veoveo --hub https://veoveo.example.com --interactive login
+veoveo factory list
+veoveo --non-interactive --json factory list
 ```
 
 `--json` prints JSON: the listing, the call result, a Task's `tasks/get` answer or its
 refusal, `{"refused": {"code", "message"}}` with the JSON-RPC error, or the whole `ask`
-transcript. Every
+transcript. Failures that have no result use `{"status": 1, "error": {"code", "message"}}`
+and exit nonzero. The error is printed once on stdout in JSON mode. Every
 global flag but `--scope` and `--json` also reads a `VEOVEO_CLI_*` environment
 variable (`VEOVEO_CLI_HUB`, `VEOVEO_CLI_CONNECT`, `VEOVEO_CLI_KEY_DIRECTORY`,
 `VEOVEO_CLI_GRANT_DIRECTORY`, `VEOVEO_CLI_BEARER_ENV`, `VEOVEO_CLI_CALLER` and
@@ -104,7 +111,7 @@ and Console. The binary installs the Hub and Lore TLS profiles before using thos
 |---|---|
 | `lore repositories` | Lists accessible repositories through `GET /lore/repositories` from a standalone client. A Computer uses `repo__list_files` with empty arguments through its existing MCP profile. |
 | `lore create <name>`, `lore share <repository>` | Creates or shares a repository with the Hub Console tool and the caller’s existing grant. |
-| `lore login`, `lore logout` | Uses Lore’s native login and logout. A working tree supplies its native remote. Outside one, logout uses an explicit issuer or the selected Hub’s /oauth issuer. Logout removes all identities for that issuer unless `--user` selects one. |
+| `lore login`, `lore logout` | Uses Lore’s native login and logout. A working tree supplies its native remote. Outside one, logout uses an explicit issuer or the explicitly configured Hub’s /oauth issuer. Logout removes all identities for that issuer unless `--user` selects one. |
 | `lore clone <url-or-repository> [directory]` | Clones an explicit secure native URL or resolves a repository ID or exact unambiguous name from the Hub catalog and appends its ID to the configured Lore server URL. An exact 32-digit hexadecimal ID can be used without consulting the catalog. |
 | `lore init [directory]` | Creates an offline repository and its ordinary working tree. An explicit `--remote <repository-url>` creates a native repository there and sets it as the working tree’s remote. |
 | `lore status`, `lore stage`, `lore commit`, `lore diff`, `lore history` | Runs native Lore repository operations in the current working tree or a tree named by `--repository-path`. Status and directory staging scan for files written outside Lore unless `--no-scan` is given. |
@@ -142,6 +149,7 @@ authority can receive the opaque managed reference. Other native operations repo
 refused credential instead of starting an interactive login. Offline commands require no Hub
 session. Native output in JSON is a status and the selected public Lore events, using the
 library’s event formats. Human output shows paths, status, diff text and revision data.
+Native commands consult Hub grants only when resolving a clone by name or calling a Hub command.
 Native library failure produces a nonzero process status. The client operates on ordinary
 working trees in-process using the public Lore API and links the fork’s native transport.
 Virtual mounts and their background service are outside the command surface.
@@ -200,8 +208,10 @@ The grant is one JSON file per Hub origin and profile,
 `<grants>/<scheme>_<host>_<port>_<profile>.json`. It holds the tokens, their expiry
 times, the client, the protected resource, and the token and revocation endpoints, so
 renewal needs no discovery. The directory is created with mode 0700 and the file with
-mode 0600; the CLI refuses a grant file that other users can read, and one that names
-another Hub or profile. Every write goes to a new file in the same directory that is
+mode 0600; the CLI refuses nonregular grant files, a grant file that other users can read,
+and one that names another Hub or profile. Origin discovery considers only protected,
+canonical files whose origin and profile match their filename. It reads local files
+without renewing credentials or contacting a Hub. Every write goes to a new file in the same directory that is
 synced and then renamed over the grant, so a reader sees the whole previous grant or
 the whole new one.
 
@@ -237,8 +247,10 @@ unexpired, so a renewal due at two thirds of the token's lifetime has the remain
 to succeed, and tries again 5 seconds later. A process that ends mid-renewal leaves the
 grant with its refresh token, which the next renewal sends as above.
 
-Every error that a new sign-in resolves ends with ``run `veoveo login` ``:
-no grant, an expired sign-in, a refused renewal or a removed grant. A renewal that got no
+Errors a new sign-in resolves name the selected Hub origin and include an explicit
+`--interactive login` command for it, with `--profile` for profiles other than `local`.
+An ended session can require `--reauthenticate` when the Hub has rejected a token the
+CLI still holds. A renewal that got no
 answer says the sign-in keeps its refresh token and renews again; its bearer serves at the
 next request once the Hub answers, and a bearer whose sign-in ended serves again once the
 person signs in, since every renewal reads the stored grant first.

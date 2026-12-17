@@ -28,7 +28,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use url::Url;
 use veoveo_hub_sdk::{HubProfileId, client::BearerSource};
 use veoveo_hub_sdk_cli::{
-    grant::{GrantBearer, GrantStore, LOGIN, RENEW_AGAIN},
+    grant::{GrantBearer, GrantStore, RENEW_AGAIN, login_command},
     hub::{HubAccess, HubAuthentication},
     sign_in::{self, Revocation, SignIn, SignedIn, SignedOut},
 };
@@ -821,7 +821,7 @@ async fn a_renewal_with_no_answer_and_no_unexpired_token_says_it_renews_again() 
     assert!(
         error.contains("HTTP 404")
             && error.contains("keeps its refresh token")
-            && !error.contains(LOGIN),
+            && !error.contains("--interactive login"),
         "{error}"
     );
     assert!(!error.contains("rt-") && !error.contains("at-"), "{error}");
@@ -845,7 +845,7 @@ async fn a_repeat_after_the_hubs_delivery_window_ends_the_sign_in_as_the_hub_dec
         .await
         .unwrap_err();
     assert!(
-        error.contains("invalid_grant") && error.contains(LOGIN),
+        error.contains("invalid_grant") && error.contains(&login_command(&fake.base, &profile())),
         "{error}"
     );
     let grant = grants.load(&fake.base, &profile()).unwrap().unwrap();
@@ -869,7 +869,7 @@ async fn a_refused_renewal_names_login() {
         .await
         .unwrap_err();
     assert!(
-        error.contains("invalid_grant") && error.contains(LOGIN),
+        error.contains("invalid_grant") && error.contains(&login_command(&fake.base, &profile())),
         "{error}"
     );
     assert!(!error.contains("rt-1"), "{error}");
@@ -946,7 +946,7 @@ async fn a_missing_grant_names_login_before_contacting_the_hub() {
     };
     assert_eq!(
         error.to_string(),
-        format!("there is no sign-in to http://127.0.0.1:1 for profile local; {LOGIN}")
+        "there is no sign-in to http://127.0.0.1:1 for profile local; run `veoveo --hub http://127.0.0.1:1 --interactive login`"
     );
 }
 
@@ -972,33 +972,28 @@ async fn the_cli_signs_in_and_out() {
     let redirect = config.redirect_uri.clone();
     let fake = Fake::start(config).await;
     let scratch = Scratch::new();
-    let grants = scratch.grants().directory().to_owned();
-    let command = |arguments: &[&str]| {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_veoveo"));
-        command
-            .args(["--hub", fake.base.as_str(), "--grants"])
-            .arg(&grants)
-            .args(arguments)
-            .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
-            .env_remove("VEOVEO_CLI_BEARER_ENV")
-            .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
-            .env_remove("VEOVEO_CLI_PROFILE")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
-    };
-    let refused = command(&["--json", "login", "--no-browser"])
-        .env("VEOVEO_CLI_NON_INTERACTIVE", "true")
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
+    let grants = scratch.grants();
+    let command = |arguments: &[&str]| standalone(&grants, arguments);
+    let refused = command(&[
+        "--hub",
+        fake.base.as_str(),
+        "--json",
+        "login",
+        "--no-browser",
+    ])
+    .env("VEOVEO_CLI_NON_INTERACTIVE", "true")
+    .stdin(Stdio::null())
+    .output()
+    .await
+    .unwrap();
     assert!(!refused.status.success());
     let error: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(error["error"]["code"], "sign_in_required");
-    assert!(!String::from_utf8_lossy(&refused.stderr).contains("Open this address"));
+    assert!(refused.stderr.is_empty());
 
     let mut login = command(&[
+        "--hub",
+        fake.base.as_str(),
         "--interactive",
         "login",
         "--no-browser",
@@ -1035,6 +1030,7 @@ async fn the_cli_signs_in_and_out() {
     let session: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(session["status"], 0);
     assert_eq!(session["managed"], false);
+    assert_eq!(session["hub"], fake.base.as_str());
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(
         !printed.contains("rt-1") && !printed.contains("at-1"),
@@ -1057,5 +1053,179 @@ async fn the_cli_signs_in_and_out() {
     let output = command(&["tools"]).output().await.unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains(LOGIN), "{error}");
+    assert!(error.contains("no Hub origin is configured"), "{error}");
+}
+
+#[cfg(feature = "native-lore")]
+fn standalone(grants: &GrantStore, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_veoveo"));
+    command
+        .arg("--grants")
+        .arg(grants.directory())
+        .args(args)
+        .env_remove("VEOVEO_CLI_HUB")
+        .env_remove("VEOVEO_CLI_CONNECT")
+        .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
+        .env_remove("VEOVEO_CLI_BEARER_ENV")
+        .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
+        .env_remove("VEOVEO_CLI_PROFILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[cfg(feature = "native-lore")]
+fn expired_grant(grants: &GrantStore, hub: &str, profile: &str) -> PathBuf {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let hub = Url::parse(hub).unwrap();
+    let profile = HubProfileId::parse(profile).unwrap();
+    let path = grants.path(&hub, &profile);
+    std::fs::create_dir_all(grants.directory()).unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path).unwrap();
+    write!(
+        file,
+        "{}",
+        json!({
+            "hub": hub,
+            "profile": profile,
+            "client_id": "veoveo-hub-sdk-cli",
+            "resource": hub.join(&format!("/mcp/{profile}")).unwrap(),
+            "token_endpoint": hub.join("/oauth/token").unwrap(),
+            "access_token": "synthetic-access-token",
+            "access_token_issued_at": "2000-01-01T00:00:00Z",
+            "access_token_expires_at": "2000-01-01T00:01:00Z",
+        })
+    )
+    .unwrap();
+    path
+}
+
+#[cfg(feature = "native-lore")]
+fn json_failure(output: std::process::Output, code: &str) -> String {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["status"], 1);
+    assert_eq!(answer["error"]["code"], code);
+    let error = answer["error"]["message"].as_str().unwrap();
+    assert!(!error.contains("synthetic-access-token"), "{error}");
+    error.to_owned()
+}
+
+#[cfg(feature = "native-lore")]
+#[tokio::test]
+async fn first_run_names_how_to_sign_in_without_an_internal_default() {
+    let scratch = Scratch::new();
+    let grants = scratch.grants();
+    for args in [
+        &["--json", "factory", "list"][..],
+        &["--json", "--interactive", "login"],
+    ] {
+        let error = json_failure(
+            standalone(&grants, args).output().await.unwrap(),
+            "sign_in_required",
+        );
+        assert!(
+            error.contains("veoveo --hub https://veoveo.example.com --interactive login"),
+            "{error}"
+        );
+        assert!(!error.contains("vv-hub.internal"), "{error}");
+    }
+}
+
+#[cfg(feature = "native-lore")]
+#[tokio::test]
+async fn expired_session_keeps_its_origin_and_profile_for_agent_and_human_guidance() {
+    let scratch = Scratch::new();
+    let grants = scratch.grants();
+    expired_grant(&grants, "https://studio.example.com", "work");
+    expired_grant(&grants, "https://other.example.com", "local");
+    let mismatched = expired_grant(&grants, "https://mismatched.example.com", "work");
+    std::fs::rename(
+        &mismatched,
+        grants.directory().join("https_wrong_443_work.json"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let insecure = expired_grant(&grants, "https://insecure.example.com", "work");
+        std::fs::set_permissions(insecure, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let symlink = expired_grant(&grants, "https://symlink.example.com", "work");
+        let target = grants.directory().join("linked-grant");
+        std::fs::rename(&symlink, &target).unwrap();
+        std::os::unix::fs::symlink(target, symlink).unwrap();
+    }
+
+    let error = json_failure(
+        standalone(&grants, &["--profile", "work", "--json", "factory", "list"])
+            .output()
+            .await
+            .unwrap(),
+        "sign_in_required",
+    );
+    let command = "veoveo --hub https://studio.example.com --profile work --interactive login";
+    assert!(
+        error.contains(command) && error.contains("holds no refresh token"),
+        "{error}"
+    );
+    let answer = standalone(&grants, &["--profile", "work", "login"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(answer.status.code(), Some(1));
+    let error = String::from_utf8(answer.stderr).unwrap();
+    assert!(
+        error.contains(command) && !error.contains("Open this address"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "native-lore")]
+#[tokio::test]
+async fn explicit_hub_precedes_environment_and_ambiguous_saved_origins_need_a_choice() {
+    let scratch = Scratch::new();
+    let grants = scratch.grants();
+    let first = "https://first.example.com";
+    let second = "https://second.example.com";
+    expired_grant(&grants, first, "local");
+    expired_grant(&grants, second, "local");
+    let args = &["--json", "login"];
+    let error = json_failure(
+        standalone(&grants, args).output().await.unwrap(),
+        "command_failed",
+    );
+    assert!(
+        error.contains("choose one with --hub") && error.contains(first) && error.contains(second),
+        "{error}"
+    );
+    let error = json_failure(
+        standalone(&grants, args)
+            .env("VEOVEO_CLI_HUB", second)
+            .output()
+            .await
+            .unwrap(),
+        "sign_in_required",
+    );
+    assert!(error.contains(second) && !error.contains(first), "{error}");
+    let error = json_failure(
+        standalone(&grants, &["--json", "--hub", first, "login"])
+            .env("VEOVEO_CLI_HUB", second)
+            .output()
+            .await
+            .unwrap(),
+        "sign_in_required",
+    );
+    assert!(error.contains(first) && !error.contains(second), "{error}");
 }

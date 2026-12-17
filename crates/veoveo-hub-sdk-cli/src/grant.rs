@@ -55,8 +55,21 @@ const RESENDS: [Duration; 3] = [
 /// again.
 pub const RENEW_AGAIN: Duration = Duration::from_secs(5);
 
-/// What every error that a new sign-in resolves tells the person to do.
-pub const LOGIN: &str = "run `veoveo login`";
+/// The command to approve a fresh grant for this origin and profile.
+pub fn login_command(hub: &Url, profile: &HubProfileId) -> String {
+    let origin = hub.origin().ascii_serialization();
+    let origin = if origin.contains('[') {
+        format!("\"{origin}\"")
+    } else {
+        origin
+    };
+    let profile_arg = if profile.as_str() == "local" {
+        String::new()
+    } else {
+        format!(" --profile {profile}")
+    };
+    format!("veoveo --hub {origin}{profile_arg} --interactive login")
+}
 
 /// A token value. It serializes as itself into the grant file and nowhere else, and its
 /// `Debug` form shows no part of it.
@@ -103,6 +116,12 @@ pub struct Grant {
 }
 
 impl Grant {
+    fn has_canonical_origin(&self) -> bool {
+        matches!(self.hub.scheme(), "https" | "http")
+            && self.hub.has_host()
+            && self.hub == origin(&self.hub)
+    }
+
     /// The grant a token response issues, requested at `requested_at`.
     pub(crate) fn issued(
         hub: &Url,
@@ -167,17 +186,15 @@ impl Grant {
     /// The refresh token a renewal at `now` may send, or why there is none.
     fn renewable(&self, now: DateTime<Utc>) -> Result<&Secret, String> {
         let Some(refresh) = &self.refresh_token else {
-            return Err(format!(
-                "the sign-in's access token has expired and the sign-in holds no refresh token; {LOGIN}"
-            ));
+            return Err(
+                "the sign-in's access token has expired and the sign-in holds no refresh token"
+                    .to_owned(),
+            );
         };
         if let Some(expiry) = self.refresh_token_expires_at
             && expiry <= now
         {
-            return Err(format!(
-                "the sign-in expired at {}; {LOGIN}",
-                expiry.to_rfc3339()
-            ));
+            return Err(format!("the sign-in expired at {}", expiry.to_rfc3339()));
         }
         Ok(refresh)
     }
@@ -249,35 +266,56 @@ impl GrantStore {
     /// read, or one that names another Hub or profile, is refused.
     pub fn load(&self, hub: &Url, profile: &HubProfileId) -> Result<Option<Grant>> {
         let path = self.path(hub, profile);
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-        };
-        #[cfg(unix)]
+        let grant = read_grant(&path).map_err(|error| {
+            anyhow!(
+                "{error:#}; fix the grant file or remove it and run `{}`",
+                login_command(hub, profile)
+            )
+        })?;
+        if let Some(grant) = &grant
+            && (!grant.has_canonical_origin()
+                || grant.hub.origin() != hub.origin()
+                || &grant.profile != profile)
         {
-            let mode = file
-                .metadata()
-                .with_context(|| format!("read {}", path.display()))?
-                .permissions()
-                .mode();
-            if mode & 0o077 != 0 {
-                bail!(
-                    "{} is open to other users (mode {:o}); delete it and {LOGIN}",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-        let grant: Grant = serde_json::from_reader(io::BufReader::new(file))
-            .with_context(|| format!("{} holds no grant; {LOGIN}", path.display()))?;
-        if grant.hub.origin() != hub.origin() || &grant.profile != profile {
             bail!(
-                "{} holds the grant of another Hub or profile; {LOGIN}",
-                path.display()
+                "{} holds the grant of another Hub or profile; run `{}` after removing the invalid file",
+                path.display(),
+                login_command(hub, profile),
             );
         }
-        Ok(Some(grant))
+        Ok(grant)
+    }
+
+    /// Saved Hub origins for this profile, including ones whose grants have expired.
+    pub fn saved_origins(&self, profile: &HubProfileId) -> Result<Vec<Url>> {
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("list {}", self.directory.display()));
+            }
+        };
+        let suffix = format!("_{profile}.json");
+        let mut origins = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let candidate = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| {
+                    (name.starts_with("https_") || name.starts_with("http_"))
+                        && name.ends_with(&suffix)
+                });
+            if candidate
+                && let Ok(Some(grant)) = read_grant(&path)
+                && &grant.profile == profile
+                && grant.has_canonical_origin()
+                && self.path(&grant.hub, profile) == path
+            {
+                origins.push(grant.hub);
+            }
+        }
+        Ok(origins)
     }
 
     /// Writes `grant` to a new file readable only by its owner, then renames it over the
@@ -364,6 +402,48 @@ impl GrantStore {
 /// Holds a grant's lock; the operating system releases it when the file closes.
 pub(crate) struct GrantLock {
     _file: File,
+}
+
+fn read_grant(path: &Path) -> Result<Option<Grant>> {
+    let read_error = || format!("read {}", path.display());
+    let entry = match fs::symlink_metadata(path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(read_error),
+    };
+    anyhow::ensure!(
+        entry.is_file(),
+        "{} is not a regular grant file",
+        path.display()
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(read_error),
+    };
+    let metadata = file.metadata().with_context(read_error)?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "{} is not a regular grant file",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        let mode = metadata.permissions().mode();
+        anyhow::ensure!(
+            mode & 0o077 == 0,
+            "{} is open to other users (mode {:o})",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    serde_json::from_reader(io::BufReader::new(file))
+        .map(Some)
+        .map_err(|_| anyhow!("{} holds no valid grant", path.display()))
 }
 
 fn stem(hub: &Url, profile: &HubProfileId) -> String {
@@ -477,11 +557,18 @@ impl GrantBearer {
     ) -> Result<Self> {
         let grant = grants.load(hub, profile)?.ok_or_else(|| {
             SignInUnavailable(format!(
-                "there is no sign-in to {} for profile {profile}; {LOGIN}",
-                hub.origin().ascii_serialization()
+                "there is no sign-in to {} for profile {profile}; run `{}`",
+                hub.origin().ascii_serialization(),
+                login_command(hub, profile),
             ))
         })?;
-        grant.usable(Utc::now()).map_err(SignInUnavailable)?;
+        grant.usable(Utc::now()).map_err(|reason| {
+            SignInUnavailable(format!(
+                "{reason} for {} profile {profile}; run `{}`",
+                hub.origin().ascii_serialization(),
+                login_command(hub, profile),
+            ))
+        })?;
         Ok(Self {
             inner: Arc::new(Inner {
                 grants,
@@ -540,7 +627,10 @@ impl GrantBearer {
         }
         match self.renew().await {
             Ok(bearer) => Ok(bearer),
-            Err(Unrenewed::Ended(reason)) => Err(CallError::Transport(reason)),
+            Err(Unrenewed::Ended(reason)) => Err(CallError::Transport(format!(
+                "{reason}; run `{} --reauthenticate`",
+                login_command(&self.inner.hub, &self.inner.profile),
+            ))),
             Err(Unrenewed::Unanswered(reason)) => {
                 self.state().unanswered = Some((Instant::now() + RENEW_AGAIN, reason.clone()));
                 self.held().ok_or(CallError::Transport(reason))
@@ -561,7 +651,7 @@ impl GrantBearer {
             .map_err(|error| Unrenewed::Unanswered(format!("{error:#}")))?
             .ok_or_else(|| {
                 Unrenewed::Ended(format!(
-                    "the sign-in to {} for profile {} was removed; {LOGIN}",
+                    "the sign-in to {} for profile {} was removed",
                     inner.hub.origin().ascii_serialization(),
                     inner.profile
                 ))
@@ -622,7 +712,7 @@ async fn renew(
                 let renewed = grant.renewed(response, requested_at);
                 grants.replace(&renewed).map_err(|error| {
                     Unrenewed::Ended(format!(
-                        "the Hub renewed the sign-in, but storing it failed: {error:#}; {LOGIN}"
+                        "the Hub renewed the sign-in, but storing it failed: {error:#}"
                     ))
                 })?;
                 return Ok(renewed);
@@ -645,7 +735,7 @@ async fn renew(
                     Err(error) => format!(" (removing its refresh token failed: {error:#})"),
                 };
                 return Err(Unrenewed::Ended(format!(
-                    "the Hub refused to renew the sign-in: {}{stored}; {LOGIN}",
+                    "the Hub refused to renew the sign-in: {}{stored}",
                     oauth::refusal_text(&refusal)
                 )));
             }
@@ -720,7 +810,7 @@ mod tests {
         let mut ended = grant(issued, 900);
         ended.refresh_token = None;
         let reason = ended.usable(Utc::now()).unwrap_err();
-        assert!(reason.contains("holds no refresh token") && reason.ends_with(LOGIN));
+        assert!(reason.contains("holds no refresh token"));
         // Unexpired, its access token still serves.
         ended.access_token_expires_at = Utc::now() + TimeDelta::minutes(5);
         assert!(ended.is_unexpired(Utc::now()));

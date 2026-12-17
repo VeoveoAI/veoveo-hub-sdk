@@ -38,6 +38,9 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["full"] }
 url.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
 [dev-dependencies]
 axum.workspace = true
 uuid.workspace = true

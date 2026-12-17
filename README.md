@@ -40,9 +40,14 @@ From the SDK checkout with its pinned Rust toolchain, install the single native 
 ```sh
 cargo install --locked --path crates/veoveo-hub-sdk-cli
 veoveo --hub https://veoveo.example.com --interactive login
-veoveo --hub https://veoveo.example.com tools
-veoveo --hub https://veoveo.example.com lore repositories
+veoveo tools
+veoveo factory list
+veoveo lore repositories
 ```
+
+Use your installation's public origin for the first sign-in. Subsequent commands
+use the single saved Hub for the selected profile. Set `--hub` or `VEOVEO_CLI_HUB`
+when you have multiple Hubs for that profile. `--hub` takes precedence.
 
 The SDK checkout supplies the build flags and the dependency patches for embedded Lore.
 Builds need the platform's C toolchain and CMake when building AWS-LC from source.
@@ -61,8 +66,9 @@ veoveo lore commit -m "Update demo"
 veoveo lore push
 ```
 
-In a Computer, agents can verify the existing Hub and Lore sign-ins and inspect a
-working tree without opening a browser or waiting for approval.
+Agents can verify existing Hub and Lore sign-ins and inspect a working tree without
+opening a browser or waiting for approval. In a Computer the runtime supplies
+the sign-ins.
 
 ```sh
 veoveo --non-interactive --json login
@@ -73,8 +79,7 @@ veoveo --json factory list
 
 Redirected input or output and `--json` default to noninteractive. An agent can
 also set `VEOVEO_CLI_NON_INTERACTIVE=true`. Missing sign-ins exit with a
-`sign_in_required` error. For a personal session, run the relevant login with
-`--interactive`. Lore uses terminal approval instructions when running in a
+`sign_in_required` error and the command to sign in. Lore uses terminal approval instructions when running in a
 Computer and keeps the Computer's managed owner credentials for its work.
 
 Projects that use only the CLI package's Rust library can declare it with

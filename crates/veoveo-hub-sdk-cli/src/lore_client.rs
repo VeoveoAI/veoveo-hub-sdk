@@ -30,9 +30,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use crate::{
-    DEFAULT_HUB_ORIGIN, HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, platform, print_json,
-};
+use crate::{HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, platform, print_json};
 
 #[derive(Args)]
 pub struct LoreArgs {
@@ -271,7 +269,7 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     let headless = hub.profile == "computer";
     let selected_hub = hub.hub.clone();
     tokio::task::spawn_blocking(move || {
-        run_native(args, &selected_hub, json, interactive, headless)
+        run_native(args, selected_hub.as_ref(), json, interactive, headless)
     })
     .await
     .context("the native Lore command did not finish")?
@@ -416,7 +414,7 @@ fn managed_remote() -> Option<Url> {
 
 fn run_native(
     args: LoreArgs,
-    selected_hub: &Url,
+    selected_hub: Option<&Url>,
     json: bool,
     interactive: bool,
     headless: bool,
@@ -596,14 +594,13 @@ fn run_native(
     output.finish(result?, json)
 }
 
-fn logout_issuer(issuer: Option<Url>, hub: &Url, worktree: &Path) -> Result<Option<Url>> {
+fn logout_issuer(issuer: Option<Url>, hub: Option<&Url>, worktree: &Path) -> Result<Option<Url>> {
     if issuer.is_some() || working_tree(worktree).is_some() {
         return Ok(issuer);
     }
-    ensure!(
-        hub.as_str().trim_end_matches('/') != DEFAULT_HUB_ORIGIN,
-        "run from a Lore repository or select the sign-in to remove with --issuer or --hub"
-    );
+    let hub = hub.context(
+        "run from a Lore repository or select the sign-in to remove with --issuer or --hub",
+    )?;
     Ok(Some(hub.join("/oauth")?))
 }
 

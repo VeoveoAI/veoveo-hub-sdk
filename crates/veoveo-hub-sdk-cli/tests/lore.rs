@@ -138,14 +138,22 @@ fn agent_lore_login_without_a_session_does_not_contact_the_remote() {
             .unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("veoveo --interactive lore login"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("Approve Lore sign-in"));
         if flags.contains(&"--json") {
             let error: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(error["error"]["code"], "sign_in_required");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("veoveo --interactive lore login")
+            );
+            assert!(stderr.is_empty(), "{stderr}");
+        } else {
+            assert!(
+                stderr.contains("veoveo --interactive lore login"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Approve Lore sign-in"));
         }
         assert_eq!(
             listener.accept().unwrap_err().kind(),

@@ -1,9 +1,11 @@
 # Veoveo CLI Design
 
 `veoveo` is the terminal client for a Veoveo installation. Its MCP commands use
-the SDK's `HubClient`. Its `lore` commands link the public Rust API of the pinned
-Veoveo Lore fork and operate on local and remote repositories. Repository and
-Factory conveniences use the existing Hub contracts and live in the CLI binary. It acts as one of the installation's OAuth clients: it lists the tools, resources,
+the SDK's `HubClient`. MCP is the daily interface to installation capabilities.
+The CLI forwards calls with the caller's grants and presents the results. The
+Hub and its providers own access, workflow and execution. Native `lore`
+working-tree commands use the pinned Lore Rust library to operate on local and
+remote repositories. The CLI acts as one of the installation's OAuth clients: it lists the tools, resources,
 prompts and skills that caller sees, shows a skill, reads a resource, calls a tool and waits for a Task-backed
 tool to end. Its `ask` command lets a chat model work on a request with the caller's
 tools, and every call the model makes reaches the Hub as an ordinary call from that
@@ -33,6 +35,11 @@ tests drive the same modules against a running installation.
 
 | Command | Does |
 |---|---|
+| `context list`, `show`, `use`, `set`, `remove` | Inspect and edit named local connection defaults. |
+| `whoami` | Reports the verified caller from Console's own Factory inventory. |
+| `status`, `doctor` | Show the current caller and Factory routes, or inspect local connection settings and MCP discovery. |
+| `capabilities [filter]` | Lists caller-visible MCP tool names and descriptions, optionally filtered by name or description. With `--schema`, an exact tool name selects its input schema. |
+| `completions <shell>` | Generates a completion script from the CLI's command tree. |
 | `login` | Signs the person in through their browser and stores the grant |
 | `logout` | Revokes the stored grant's refresh token at the Hub and deletes the grant |
 | `tools` | Lists the caller's tools with their annotations and input schemas |
@@ -46,8 +53,28 @@ tests drive the same modules against a running installation.
 | `tasks get <task-id>` | Reads a Task by its identifier through `tasks/get` and prints its status, its status message and, once it ended, its result or error; an identifier the Hub refuses, such as another person's Task or an unknown one, prints the refusal and exits with a failure status |
 | `tasks cancel <task-id>` | Requests the Task's cancellation through `tasks/cancel`, then prints its status as `tasks get` does; a refused identifier is printed and fails the same way |
 
-Global flags name the Hub and the caller. `--hub` takes precedence over
-`VEOVEO_CLI_HUB` and names the Hub's public origin, which tokens and assertions name.
+## Local Contexts
+
+`context set <name> --hub <origin> [--profile <profile>] [--lore-remote <url>]` saves
+nonsecret defaults. Names are ASCII letters, digits, hyphens or underscores. `context use
+<name>` selects an existing context, `context show [name]` shows a context, and `context
+remove <name>` removes it and clears the selection if it was active. Context changes are
+local and are saved atomically in `contexts.json` beside the default grant directory.
+They never touch a grant or contact a Hub. The file holds only names, canonical public Hub
+origins, profiles, optional native Lore server bases and the selected name.
+
+For each connection field the corresponding flag takes precedence over its environment
+variable, then the selected context supplies a default. `--context` takes precedence over
+`VEOVEO_CLI_CONTEXT`, which takes precedence over `context use`. A stored Hub grant can
+only be used at its saved origin and profile, and the single-grant lookup still applies
+when no origin is configured. A runtime bearer or explicit caller key uses the runtime's
+existing connection settings and does not use stored contexts. A different explicit Hub
+origin also drops the context's Lore remote default. A native working tree's
+recorded remote governs its native operations. Offline native operations do not require
+Hub credentials.
+
+Global flags name the Hub and the caller. `--hub` names the Hub's public origin, which
+tokens and assertions name.
 With a caller key or a runtime bearer, the default remains `http://vv-hub.internal:8080`.
 `--keys`
 is the directory holding the caller's ML-DSA-87 key `<caller>.pem`, and `--caller` the
@@ -100,6 +127,29 @@ variable (`VEOVEO_CLI_HUB`, `VEOVEO_CLI_CONNECT`, `VEOVEO_CLI_KEY_DIRECTORY`,
 `VEOVEO_CLI_PROFILE`), as do `login`'s `--client` and `--redirect-uri` and `ask`'s
 `--model-url` and `--model`.
 
+Command errors return status 1, while invalid command-line arguments return 2. JSON
+usage errors contain a single `usage_error` result and omit raw argument values.
+Help and version requests print normally and succeed. Agent commands never start
+an interactive approval or prompt for input.
+
+## Installation Operations
+
+`installation versions` reads the repository's public `component-lock.json` through
+the Core installation contract and reports the desired pins. `installation plan`
+(`status`, `drift` or `verify`) delegates to the operator's `veoveo-installer plan`.
+The installer reports exit 0 for matching reads, 1 for failure and 2 for differences
+or unreadable state. `installation apply` explicitly calls `apply`. `installation
+recover` calls `apply` only for its required `--step` arguments to reconcile those steps.
+`installation identity-check` delegates to `identity hub --check`.
+
+The operator supplies an installer with `--installer` or `VEOVEO_INSTALLER`, or the
+CLI finds `veoveo-installer` on PATH. Delegated commands require the operator's
+private directory through `--private` or `VEOVEO_INSTALLER_PRIVATE`. The CLI passes
+the repository, private directory, and any repeated `--step` values as process arguments.
+Offline `versions` reads only the public lock. The child receives no terminal input. Human output
+preserves installer evidence. JSON reports the action and outcome without forwarding
+the child's untrusted output. The CLI owns no installation credentials or apply logic.
+
 ## Lore and Factory commands
 
 The `veoveo-hub-sdk-cli` package builds one executable on macOS, Linux and Windows,
@@ -117,7 +167,19 @@ and Console. The binary installs the Hub and Lore TLS profiles before using thos
 | `lore status`, `lore stage`, `lore commit`, `lore diff`, `lore history` | Runs native Lore repository operations in the current working tree or a tree named by `--repository-path`. Status and directory staging scan for files written outside Lore unless `--no-scan` is given. |
 | `lore branch list`, `create`, `switch` | Lists local or remote branches, creates and enters a new branch from the current working tree, or switches using Lore’s safeguards for pending changes. |
 | `lore push`, `lore sync` | Publishes or synchronizes an ordinary working tree through its native Lore remote. |
+| `lore activity`, `lore access` | Reads pushes with Repo's `activity` tool and repository grants with Console's `repository_access` tool. |
 | `factory list`, `status`, `logs`, `watch`, `select` | Dispatches to the matching existing Console tool through the caller’s MCP profile and permissions. |
+| `computer status`, `computer restart` | Calls Console's `computer` tool. A restart requires the explicit restart command. |
+
+Factory status and logs can infer repository and branch from a native checkout, and
+watch can infer its repository. Explicit identifiers take precedence. `factory select
+<server> --current` expressly selects the checkout's branch. `lore diff -U` (also
+`--unified`) sets the patch's context line count. `lore push --wait`
+publishes through native Lore and then observes the Factory through Console for the
+exact repository, branch and revision the native push reported. A newer applied
+revision cannot satisfy that wait. The wait uses bounded backoff, includes the push
+receipt in JSON, and reports matching failures or a timeout. No command implicitly
+changes a repository's watch or route selection.
 
 `--lore-remote` (or `VEOVEO_LORE_REMOTE`) names the installation’s native Lore server
 base URL. The repository’s recorded remote takes precedence for working-tree commands

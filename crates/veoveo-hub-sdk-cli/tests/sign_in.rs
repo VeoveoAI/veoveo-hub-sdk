@@ -1067,6 +1067,8 @@ fn standalone(grants: &GrantStore, args: &[&str]) -> tokio::process::Command {
         .env_remove("VEOVEO_CLI_CONNECT")
         .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
         .env_remove("VEOVEO_CLI_BEARER_ENV")
+        .env_remove("VEOVEO_CLI_CONTEXT")
+        .env("XDG_CONFIG_HOME", grants.directory())
         .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
         .env_remove("VEOVEO_CLI_PROFILE")
         .stdin(Stdio::null())

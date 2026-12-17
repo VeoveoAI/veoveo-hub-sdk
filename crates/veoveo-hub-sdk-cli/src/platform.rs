@@ -7,7 +7,172 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use veoveo_hub_sdk::{client::HubClient, hub::HubToolName};
 
-use crate::{HubArgs, print_json};
+use crate::{CommandExit, HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, lore_client, print_json};
+
+#[derive(Subcommand)]
+pub enum ComputerCommand {
+    /// Show the caller's Computer, including any newly installed update.
+    Status,
+    /// Request a restart of the caller's Computer.
+    Restart,
+}
+
+pub async fn computer(hub: &HubArgs, command: ComputerCommand) -> Result<()> {
+    let client = hub.access()?.client().await?;
+    let arguments = match command {
+        ComputerCommand::Status => json!({}),
+        ComputerCommand::Restart => json!({"restart": true}),
+    };
+    let result = tool(&client, "console__computer", arguments).await?;
+    if hub.json {
+        return print_json(&result);
+    }
+    println!(
+        "Computer {}  {}",
+        result["computer"].as_str().unwrap_or(""),
+        result["sandbox"].as_str().unwrap_or("unknown")
+    );
+    if let Some(version) = result["version"]["version"].as_str() {
+        println!("Version {version}");
+    }
+    if result["updateAvailable"] == true
+        && let Some(current) = result["current"]["version"].as_str()
+    {
+        println!("Update available {current}");
+    }
+    for field in ["restart", "updated", "failure"] {
+        if !result[field].is_null() {
+            println!("{field}  {}", result[field]);
+        }
+    }
+    for field in ["blocked", "currentUnavailable"] {
+        if let Some(reason) = result[field].as_str() {
+            println!("{reason}");
+        }
+    }
+    if let Some(note) = result["whatsNew"]["note"].as_str() {
+        println!("{note}");
+    }
+    Ok(())
+}
+
+pub async fn identity(hub: &HubArgs, status: bool) -> Result<()> {
+    let access = hub.access()?;
+    let client = access.client().await?;
+    let factory = tool(&client, "console__factory", json!({"scope": "own"})).await?;
+    let caller = factory["caller"]
+        .as_str()
+        .filter(|caller| !caller.is_empty())
+        .context("Console's Factory inventory names no caller")?;
+    let origin = access.hub.origin().ascii_serialization();
+    let mut result =
+        json!({"caller": caller, "hub": origin, "profile": access.profile, "context": hub.context});
+    if status {
+        result["factory"] = json!({
+            "repositories": factory["repositories"].as_array().map_or(0, Vec::len),
+            "baseBranch": factory["baseBranch"],
+            "routes": factory["routes"],
+        });
+    }
+    if hub.json {
+        return print_json(&result);
+    }
+    println!("{caller}  {origin}  {}", access.profile);
+    if status {
+        println!(
+            "Factory repositories  {}",
+            result["factory"]["repositories"]
+        );
+        for route in factory["routes"].as_array().into_iter().flatten() {
+            println!(
+                "{}  {}",
+                route["server"].as_str().unwrap_or(""),
+                route["unavailable"]
+                    .as_str()
+                    .or(route["branch"].as_str())
+                    .unwrap_or("installed")
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn doctor(hub: &mut HubArgs) -> Result<()> {
+    let mut result = json!({"status": 0, "checks": {
+        "credentialSource": if hub.bearer_env.is_some() { "runtime" } else if hub.keys.is_some() { "caller_key" } else { "stored_grant" },
+        "interactive": hub.allows_interactive_login(),
+    }});
+    let check = tokio::time::timeout(SIGN_IN_CHECK_TIMEOUT, async {
+        hub.apply_context()?;
+        result["checks"]["context"] = json!(hub.context);
+        let access = hub.access()?;
+        result["checks"]["hub"] = json!(access.hub.origin().ascii_serialization());
+        result["checks"]["profile"] = json!(access.profile);
+        let listing = access.client().await?.tools().await?;
+        result["checks"]["mcp"] = json!({"tools": listing.items.len(), "providerFailures": listing.discovery.failures.len()});
+        Ok::<_, anyhow::Error>(())
+    }).await.context("timed out checking the Hub's MCP capabilities").and_then(|check| check);
+    if let Err(error) = &check {
+        let code = if error.is::<SignInRequired>()
+            || error.is::<veoveo_hub_sdk_cli::grant::SignInUnavailable>()
+        {
+            "sign_in_required"
+        } else {
+            "command_failed"
+        };
+        result["status"] = json!(1);
+        result["error"] = json!({"code": code, "message": error.to_string()});
+    }
+    if hub.json {
+        print_json(&result)?;
+    } else if let Some(checks) = result["checks"].as_object() {
+        for (name, detail) in checks {
+            println!("{name}  {detail}");
+        }
+        if let Err(error) = &check {
+            eprintln!("{error}");
+        }
+    }
+    check.map_err(|_| CommandExit(1).into())
+}
+
+pub async fn capabilities(hub: &HubArgs, filter: Option<String>, schema: bool) -> Result<()> {
+    let client = hub.access()?.client().await?;
+    let tools = crate::listed(client.tools().await?);
+    if schema {
+        let tool = tools
+            .iter()
+            .find(|tool| Some(tool.name.as_ref()) == filter.as_deref())
+            .context("there is no visible tool with that exact name")?;
+        return print_json(tool.input_schema.as_ref());
+    }
+    let filter = filter.map(|filter| filter.to_lowercase());
+    let capabilities: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.name.as_ref();
+            let description = tool.description.as_deref().unwrap_or("");
+            filter
+                .as_ref()
+                .is_none_or(|filter| {
+                    name.to_lowercase().contains(filter)
+                        || description.to_lowercase().contains(filter)
+                })
+                .then_some((name, description))
+        })
+        .collect();
+    if hub.json {
+        let result: Vec<_> = capabilities
+            .iter()
+            .map(|(name, description)| json!({"name": name, "description": description}))
+            .collect();
+        return print_json(&result);
+    }
+    for (name, description) in capabilities {
+        println!("{name}  {description}");
+    }
+    Ok(())
+}
 
 #[derive(Subcommand)]
 pub enum FactoryCommand {
@@ -20,8 +185,8 @@ pub enum FactoryCommand {
     /// Show a branch instance and the state of its build.
     Status {
         /// The Lore repository's ID.
-        repository: String,
-        branch: String,
+        repository: Option<String>,
+        branch: Option<String>,
         #[arg(long)]
         link: Option<String>,
         /// Seconds to wait for the revision to serve or fail.
@@ -31,8 +196,8 @@ pub enum FactoryCommand {
     /// Read a branch instance's recent output.
     Logs {
         /// The Lore repository's ID.
-        repository: String,
-        branch: String,
+        repository: Option<String>,
+        branch: Option<String>,
         #[arg(long)]
         link: Option<String>,
         /// Only return lines since this RFC 3339 timestamp.
@@ -44,12 +209,15 @@ pub enum FactoryCommand {
     /// Watch a repository so the Factory builds its served branches.
     Watch {
         /// The Lore repository's ID.
-        repository: String,
+        repository: Option<String>,
     },
     /// Select the branch that serves a tool provider. Omit it to restore the base branch.
     Select {
         server: String,
         branch: Option<String>,
+        /// Select the current branch of the native Lore working tree.
+        #[arg(long, conflicts_with = "branch")]
+        current: bool,
     },
 }
 
@@ -167,27 +335,48 @@ pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
             branch,
             link,
             wait,
-        } => (
-            "console__status",
-            json!({"repository": repository, "branch": branch, "link": link, "wait": wait}),
-        ),
+        } => {
+            let (repository, branch) = branch_target(hub, repository, branch).await?;
+            (
+                "console__status",
+                json!({"repository": repository, "branch": branch, "link": link, "wait": wait}),
+            )
+        }
         FactoryCommand::Logs {
             repository,
             branch,
             link,
             since,
             limit,
-        } => (
-            "console__logs",
-            json!({"repository": repository, "branch": branch, "link": link, "since": since, "limit": limit}),
-        ),
+        } => {
+            let (repository, branch) = branch_target(hub, repository, branch).await?;
+            (
+                "console__logs",
+                json!({"repository": repository, "branch": branch, "link": link, "since": since, "limit": limit}),
+            )
+        }
         FactoryCommand::Watch { repository } => {
+            let repository = match repository {
+                Some(repository) => repository_id(hub, repository).await?,
+                None => current_checkout().await?.repository,
+            };
             ("console__watch", json!({"repository": repository}))
         }
-        FactoryCommand::Select { server, branch } => (
-            "console__select",
-            json!({"server": server, "branch": branch}),
-        ),
+        FactoryCommand::Select {
+            server,
+            branch,
+            current,
+        } => {
+            let branch = if current {
+                Some(current_checkout().await?.branch)
+            } else {
+                branch
+            };
+            (
+                "console__select",
+                json!({"server": server, "branch": branch}),
+            )
+        }
     };
     let result = tool(&client, name, arguments).await?;
     if name == "console__factory" && !hub.json {
@@ -218,6 +407,180 @@ pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
     } else {
         print_json(&result)
     }
+}
+
+async fn repository_id(hub: &HubArgs, name: String) -> Result<String> {
+    if name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(name);
+    }
+    Ok(repositories(hub).await?.resolve(&name)?.id.clone())
+}
+
+async fn current_checkout() -> Result<lore_client::Checkout> {
+    lore_client::checkout().await?.context(
+        "run from a native Lore working tree or provide the repository and branch explicitly",
+    )
+}
+
+async fn branch_target(
+    hub: &HubArgs,
+    repository: Option<String>,
+    branch: Option<String>,
+) -> Result<(String, String)> {
+    let repository = match repository {
+        Some(repository) => Some(repository_id(hub, repository).await?),
+        None => None,
+    };
+    match (repository, branch) {
+        (Some(repository), Some(branch)) => Ok((repository, branch)),
+        (repository, branch) => {
+            let checkout = current_checkout().await?;
+            anyhow::ensure!(
+                repository
+                    .as_ref()
+                    .is_none_or(|id| id.eq_ignore_ascii_case(&checkout.repository)),
+                "provide the branch for a repository other than this working tree's repository"
+            );
+            Ok((
+                repository.unwrap_or(checkout.repository),
+                branch.unwrap_or(checkout.branch),
+            ))
+        }
+    }
+}
+
+pub async fn repository_access(hub: &HubArgs, target: String) -> Result<()> {
+    let repository = repository_id(hub, target).await?;
+    let client = hub.access()?.client().await?;
+    let result = tool(
+        &client,
+        "console__repository_access",
+        json!({"repository": repository}),
+    )
+    .await?;
+    print_json(&result)
+}
+
+pub async fn activity(
+    hub: &HubArgs,
+    repository: Option<String>,
+    branch: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+) -> Result<()> {
+    let repository = match repository {
+        Some(repository) => Some(repository_id(hub, repository).await?),
+        None => None,
+    };
+    let client = hub.access()?.client().await?;
+    let result = tool(
+        &client,
+        "repo__activity",
+        json!({"repository": repository, "branch": branch, "cursor": cursor, "limit": limit}),
+    )
+    .await?;
+    if hub.json {
+        return print_json(&result);
+    }
+    let pushes = result["pushes"]
+        .as_array()
+        .context("Repo did not return an activity page")?;
+    for push in pushes {
+        println!(
+            "{}  {}  {}  {}",
+            push["repositoryName"].as_str().unwrap_or(""),
+            push["branch"].as_str().unwrap_or(""),
+            push["revision"].as_str().unwrap_or(""),
+            push["message"].as_str().unwrap_or("")
+        );
+    }
+    if let Some(next) = result["next"].as_str() {
+        println!("Next cursor {next}");
+    }
+    Ok(())
+}
+
+pub async fn wait_for_revision(
+    client: &HubClient,
+    push: &lore_client::PushReceipt,
+    timeout: Duration,
+) -> Result<Value> {
+    tokio::time::timeout(timeout, async {
+        let mut delay = Duration::from_secs(2);
+        loop {
+            let factory = tool(client, "console__factory", json!({"scope": "own"})).await?;
+            if let Some(status) = serving_revision(&factory, push)? {
+                return Ok(status);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(15));
+        }
+    })
+    .await
+    .context("timed out waiting for the exact Factory revision to serve")?
+}
+
+fn serving_revision(factory: &Value, push: &lore_client::PushReceipt) -> Result<Option<Value>> {
+    let repositories = factory["repositories"]
+        .as_array()
+        .context("Console did not return a Factory inventory")?;
+    let Some(repository) = repositories
+        .iter()
+        .find(|repo| repo["id"] == push.repository)
+    else {
+        return Ok(None);
+    };
+    let branch = repository["branches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|branch| branch["name"] == push.branch);
+    let instance = repository["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|instance| instance["branch"] == push.branch && instance["link"].is_null());
+    if let Some(status) = instance.map(|instance| &instance["detail"]["status"]) {
+        if status["servingRevision"] == push.revision {
+            return Ok(Some(status.clone()));
+        }
+        if status["appliedRevision"] == push.revision
+            && !status["failed"].is_null()
+            && branch.is_some_and(|branch| branch["latest"] == push.revision)
+        {
+            let failure = &status["failed"];
+            bail!(
+                "Factory failed at {}: {}",
+                failure["stage"].as_str().unwrap_or("unknown stage"),
+                failure["message"]
+                    .as_str()
+                    .unwrap_or("see veoveo factory status")
+            );
+        }
+    }
+    if let Some(branch) = branch.filter(|branch| branch["latest"] == push.revision)
+        && let Some(state @ ("no_run" | "name_refused" | "prepare_failed" | "links_failed")) =
+            branch["state"].as_str()
+    {
+        bail!(
+            "Factory reports {state}: {}",
+            branch["message"]
+                .as_str()
+                .unwrap_or("see veoveo factory status")
+        );
+    }
+    if repository.get("watch").is_some_and(Value::is_null) {
+        bail!(
+            "Factory is not watching this repository; use veoveo factory watch explicitly to watch it"
+        );
+    }
+    if let Some(failure) = repository["watch"]["failed"].as_str() {
+        bail!("the Factory watch failed: {failure}");
+    }
+    if let Some(failure) = repository["branchesError"].as_str() {
+        bail!("Factory could not read the repository's branches: {failure}");
+    }
+    Ok(None)
 }
 
 fn print_factory(result: &Value) -> Result<()> {
@@ -297,6 +660,49 @@ async fn tool(client: &HubClient, name: &str, arguments: Value) -> Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_wait_only_accepts_the_exact_serving_revision() {
+        let push = lore_client::PushReceipt {
+            repository: "repo".into(),
+            branch: "main".into(),
+            revision: "new".into(),
+        };
+        let factory = |latest: &str, state: &str, applied: &str, serving: &str, failed: Value| {
+            json!({
+                "repositories": [{"id": "repo", "watch": {"failed": null},
+                    "branches": [{"name": "main", "latest": latest, "state": state}],
+                    "instances": [{"branch": "main", "link": null, "detail": {"status": {
+                        "appliedRevision": applied, "servingRevision": serving, "failed": failed
+                    }}}]
+                }]
+            })
+        };
+        let failed = json!({"stage": "build", "message": "failed fixture"});
+        let stale = factory("new", "pending", "old", "old", failed.clone());
+        assert!(serving_revision(&stale, &push).unwrap().is_none());
+        let newer = factory("newer", "served", "newer", "newer", Value::Null);
+        assert!(serving_revision(&newer, &push).unwrap().is_none());
+        let forbidden = factory("new", "no_run", "old", "old", Value::Null);
+        assert!(
+            serving_revision(&forbidden, &push)
+                .unwrap_err()
+                .to_string()
+                .contains("no_run")
+        );
+        let failed = factory("new", "pending", "new", "old", failed);
+        assert!(
+            serving_revision(&failed, &push)
+                .unwrap_err()
+                .to_string()
+                .contains("failed fixture")
+        );
+        let exact = factory("new", "served", "new", "new", Value::Null);
+        assert_eq!(
+            serving_revision(&exact, &push).unwrap().unwrap()["servingRevision"],
+            "new"
+        );
+    }
 
     #[test]
     fn repository_selection_prefers_exact_id_and_rejects_ambiguous_names() {

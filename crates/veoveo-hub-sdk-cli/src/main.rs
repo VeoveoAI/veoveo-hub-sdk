@@ -1,7 +1,8 @@
 use std::{io::IsTerminal as _, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, Parser, Subcommand};
+use clap_complete::Shell;
 use rmcp::model::JsonObject;
 use serde_json::Value;
 use url::Url;
@@ -20,6 +21,8 @@ use veoveo_hub_sdk_cli::{
 };
 use veoveo_types::{OAuthClientId, ResourceUri, ScopeName};
 
+mod context;
+mod installation;
 mod lore_client;
 mod platform;
 
@@ -31,7 +34,7 @@ const SIGN_IN_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 #[command(
     name = "veoveo",
     version,
-    after_help = "Examples:\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo factory list\n  veoveo --non-interactive --json factory list"
+    after_help = "Examples\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo status\n  veoveo capabilities console\n  veoveo --non-interactive --json factory list\n  veoveo lore status"
 )]
 struct Cli {
     #[command(flatten)]
@@ -45,6 +48,12 @@ struct HubArgs {
     /// The Hub's public origin. Standalone commands can reuse one saved origin for the profile.
     #[arg(long, env = "VEOVEO_CLI_HUB", global = true)]
     hub: Option<Url>,
+    /// A saved context used for connection defaults.
+    #[arg(long, env = "VEOVEO_CLI_CONTEXT", global = true)]
+    context: Option<String>,
+    /// The native Lore server base URL.
+    #[arg(long, env = "VEOVEO_LORE_REMOTE", global = true)]
+    lore_remote: Option<Url>,
     /// The address the Hub's host reaches, such as 127.0.0.1:8080 on a host where a
     /// local installation publishes its edge.
     #[arg(long, env = "VEOVEO_CLI_CONNECT", global = true)]
@@ -73,13 +82,8 @@ struct HubArgs {
     )]
     caller: String,
     /// The Hub profile whose MCP endpoint, `{hub}/mcp/{profile}`, the caller uses.
-    #[arg(
-        long,
-        env = "VEOVEO_CLI_PROFILE",
-        default_value = "local",
-        global = true
-    )]
-    profile: String,
+    #[arg(long, env = "VEOVEO_CLI_PROFILE", global = true)]
+    profile: Option<String>,
     #[arg(long, default_value = "mcp", global = true)]
     scope: String,
     /// Print JSON instead of text.
@@ -100,6 +104,30 @@ struct HubArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Save and choose local connection defaults.
+    #[command(subcommand)]
+    Context(context::ContextCommand),
+    /// Identify the caller verified by the Hub.
+    Whoami,
+    /// Summarize the current Hub and Factory routes.
+    Status,
+    /// Check local connection settings and read the caller's MCP capabilities.
+    Doctor,
+    /// Search available MCP tools by name or description.
+    Capabilities {
+        filter: Option<String>,
+        /// Show the input schema for the exact tool named as the filter.
+        #[arg(long, requires = "filter")]
+        schema: bool,
+    },
+    /// Generate shell completions.
+    #[command(visible_alias = "completion")]
+    Completions { shell: Shell },
+    /// Read desired installation versions or delegate to the operator's installer.
+    Installation(installation::InstallationArgs),
+    /// Inspect or restart the caller's Computer.
+    #[command(subcommand)]
+    Computer(platform::ComputerCommand),
     /// Verify the current Hub sign-in or sign in through the browser in interactive mode.
     Login(LoginArgs),
     /// Revoke the stored grant at the Hub and delete it.
@@ -208,7 +236,29 @@ struct AskArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.len() == 1 {
+        let _ = Cli::command().print_help();
+        println!();
+        return ExitCode::SUCCESS;
+    }
+    let json_requested = args
+        .iter()
+        .take_while(|arg| arg.as_os_str() != "--")
+        .any(|arg| arg.as_os_str() == "--json");
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(error) if json_requested => {
+            write_error(
+                2,
+                "usage_error",
+                &format!("{}; see `veoveo --help`", error.kind()),
+            );
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
     let json_errors = cli.hub.json;
     let result = match veoveo_hub_sdk::tls::install() {
         Ok(()) => execute(cli).await,
@@ -217,6 +267,9 @@ async fn main() -> ExitCode {
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };
+    if let Some(exit) = error.downcast_ref::<CommandExit>() {
+        return ExitCode::from(exit.0);
+    }
     if !json_errors {
         eprintln!("Error: {error:?}");
     } else if !error.is::<ReportedError>() {
@@ -225,29 +278,104 @@ async fn main() -> ExitCode {
         } else {
             "command_failed"
         };
-        let error =
-            serde_json::json!({"status": 1, "error": {"code": code, "message": error.to_string()}});
-        println!("{error}");
+        write_error(1, code, &error.to_string());
     }
     ExitCode::FAILURE
 }
 
-async fn execute(cli: Cli) -> Result<()> {
-    cli.hub.admits(&cli.command)?;
-    let json = cli.hub.json;
+fn write_error(status: u8, code: &str, message: &str) {
+    println!(
+        "{}",
+        serde_json::json!({"status": status, "error": {"code": code, "message": message}})
+    );
+}
+
+async fn execute(mut cli: Cli) -> Result<()> {
+    let hub = &mut cli.hub;
+    hub.admits(&cli.command)?;
+    let json = hub.json;
+    let needs_defaults = match &cli.command {
+        Command::Context(_) | Command::Completions { .. } | Command::Installation(_) => false,
+        Command::Lore(args) => args.uses_context(),
+        _ => true,
+    };
+    if needs_defaults && !matches!(&cli.command, Command::Doctor) {
+        hub.apply_context()?;
+    }
     match cli.command {
-        Command::Login(args) => login(&cli.hub, args).await,
-        Command::Logout => logout(&cli.hub).await,
-        Command::Lore(args) => lore_client::run(&cli.hub, args).await,
-        Command::Factory(command) => platform::factory(&cli.hub, command).await,
+        Command::Context(command) => context::run(hub, command),
+        Command::Completions { shell } => {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "veoveo", &mut script);
+            let script = String::from_utf8(script).context("the completion script is not UTF-8")?;
+            if json {
+                print_json(&serde_json::json!({"shell": shell.to_string(), "script": script}))
+            } else {
+                print!("{script}");
+                Ok(())
+            }
+        }
+        Command::Installation(args) => installation::run(args, json).await,
+        Command::Whoami => platform::identity(hub, false).await,
+        Command::Status => platform::identity(hub, true).await,
+        Command::Doctor => platform::doctor(hub).await,
+        Command::Capabilities { filter, schema } => {
+            platform::capabilities(hub, filter, schema).await
+        }
+        Command::Computer(command) => platform::computer(hub, command).await,
+        Command::Login(args) => login(hub, args).await,
+        Command::Logout => logout(hub).await,
+        Command::Lore(args) => lore_client::run(hub, args).await,
+        Command::Factory(command) => platform::factory(hub, command).await,
         Command::Hub(command) => {
-            let client = cli.hub.access()?.client().await?;
+            let client = hub.access()?.client().await?;
             run(&client, command, json).await
         }
     }
 }
 
 impl HubArgs {
+    fn apply_context(&mut self) -> Result<()> {
+        if self.keys.is_some() || self.bearer_env.is_some() {
+            anyhow::ensure!(
+                self.context.is_none(),
+                "--context cannot select a connection for --keys or --bearer-env"
+            );
+            return Ok(());
+        }
+        let path = match self.context_path() {
+            Ok(path) => path,
+            Err(error) if self.context.is_some() => return Err(error),
+            Err(_) => return Ok(()),
+        };
+        if let Some((name, connection)) =
+            context::ContextStore::new(path).selected(self.context.as_deref())?
+        {
+            self.context = Some(name);
+            if self
+                .hub
+                .as_ref()
+                .is_none_or(|hub| hub.origin() == connection.hub.origin())
+            {
+                self.lore_remote = self.lore_remote.take().or(connection.lore_remote);
+            }
+            self.hub.get_or_insert(connection.hub);
+            self.profile
+                .get_or_insert_with(|| connection.profile.as_str().to_owned());
+        }
+        Ok(())
+    }
+
+    fn profile_id(&self) -> Result<HubProfileId> {
+        Ok(HubProfileId::parse(
+            self.profile.as_deref().unwrap_or("local"),
+        )?)
+    }
+
+    fn context_path(&self) -> Result<PathBuf> {
+        Ok(Self::default_grant_directory()?.with_file_name("contexts.json"))
+    }
+
     fn allows_interactive_login(&self) -> bool {
         self.interactive
             || (!self.non_interactive
@@ -270,9 +398,7 @@ impl HubArgs {
                 "ask",
                 "that runtime runs its own agent and gives the CLI no chat model; use `tools` and `call`",
             ),
-            Command::Login(_) | Command::Hub(_) | Command::Lore(_) | Command::Factory(_) => {
-                return Ok(());
-            }
+            _ => return Ok(()),
         };
         Err(anyhow!(
             "`{name}` does not apply here: the Hub credential comes from {variable} \
@@ -308,7 +434,7 @@ impl HubArgs {
     }
 
     fn with(&self, authentication: HubAuthentication) -> Result<HubAccess> {
-        let profile = HubProfileId::parse(&self.profile)?;
+        let profile = self.profile_id()?;
         let hub = match (&self.hub, &authentication) {
             (Some(hub), _) => hub.clone(),
             (None, HubAuthentication::StoredGrant { grants }) => {
@@ -350,7 +476,7 @@ impl HubArgs {
         }
     }
 
-    fn grants(&self) -> Result<GrantStore> {
+    fn default_grant_directory() -> Result<PathBuf> {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         let xdg = std::env::var_os("XDG_CONFIG_HOME");
         #[cfg(windows)]
@@ -361,10 +487,14 @@ impl HubArgs {
                 None
             }
         });
-        let directory = match &self.grants {
-            Some(directory) => directory.clone(),
-            None => GrantStore::default_directory(xdg, home)?,
-        };
+        GrantStore::default_directory(xdg, home)
+    }
+
+    fn grants(&self) -> Result<GrantStore> {
+        let directory = self
+            .grants
+            .clone()
+            .map_or_else(Self::default_grant_directory, Ok)?;
         Ok(GrantStore::new(directory))
     }
 }
@@ -501,6 +631,17 @@ impl std::fmt::Display for ReportedError {
 }
 
 impl std::error::Error for ReportedError {}
+
+#[derive(Debug)]
+struct CommandExit(u8);
+
+impl std::fmt::Display for CommandExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "command exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for CommandExit {}
 
 /// Opens `address` in the person's browser through the platform's opener. The address
 /// carries the PKCE challenge and state, never a token.
@@ -801,6 +942,14 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_graph_and_diff_options_are_unambiguous() {
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["veoveo", "--context", "work", "lore", "diff", "-U", "2"])
+            .unwrap();
+        assert_eq!(cli.hub.context.as_deref(), Some("work"));
+    }
 
     #[test]
     fn environment_bearer_needs_no_key_or_client_credentials_inputs() {

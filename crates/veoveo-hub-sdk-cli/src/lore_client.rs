@@ -36,9 +36,6 @@ use crate::{HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, platform, print_json
 pub struct LoreArgs {
     #[command(subcommand)]
     command: LoreCommand,
-    /// Native Lore server base URL for repository names and sign-in.
-    #[arg(long, env = "VEOVEO_LORE_REMOTE", global = true)]
-    lore_remote: Option<Url>,
     /// Run against this working tree. Relative file arguments resolve from this directory.
     #[arg(long, global = true)]
     repository_path: Option<PathBuf>,
@@ -47,11 +44,43 @@ pub struct LoreArgs {
     identity: Option<String>,
 }
 
+impl LoreArgs {
+    pub fn uses_context(&self) -> bool {
+        matches!(
+            &self.command,
+            LoreCommand::Repositories
+                | LoreCommand::Create { .. }
+                | LoreCommand::Share { .. }
+                | LoreCommand::Activity { .. }
+                | LoreCommand::Access { .. }
+                | LoreCommand::Login(_)
+                | LoreCommand::Logout { .. }
+                | LoreCommand::Push { wait: Some(_), .. }
+        ) || matches!(&self.command, LoreCommand::Clone { source, .. } if !source.contains("://"))
+    }
+}
+
 #[derive(Subcommand)]
 enum LoreCommand {
     /// List the repositories the Hub lets you read.
     #[command(visible_alias = "list")]
     Repositories,
+    /// Read recent pushes from Repo.
+    Activity {
+        /// The repository's ID or an exact readable name.
+        repository: Option<String>,
+        #[arg(long, requires = "repository")]
+        branch: Option<String>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=50))]
+        limit: Option<u32>,
+    },
+    /// Show repository access reported by Console.
+    Access {
+        /// The repository's ID or an exact readable name.
+        repository: String,
+    },
     /// Create a shared repository on the installation through Hub.
     Create {
         name: String,
@@ -136,6 +165,9 @@ enum LoreCommand {
     Push {
         /// Defaults to the current branch.
         branch: Option<String>,
+        /// Wait for this exact pushed revision to serve in Factory (default 120 seconds).
+        #[arg(long, num_args = 0..=1, default_missing_value = "120", value_parser = clap::value_parser!(u64).range(1..=900))]
+        wait: Option<u64>,
     },
     /// Synchronize with the configured native remote.
     Sync {
@@ -151,8 +183,8 @@ enum LoreCommand {
         from: Option<String>,
         #[arg(long)]
         to: Option<String>,
-        #[arg(long, default_value_t = 3)]
-        context: u32,
+        #[arg(short = 'U', long = "unified", default_value_t = 3)]
+        unified: u32,
         paths: Vec<PathBuf>,
     },
     /// List native revision identifiers and their parents.
@@ -239,6 +271,24 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
         LoreCommand::Create { name, id } => {
             return platform::create_repository(hub, std::mem::take(name), id.take()).await;
         }
+        LoreCommand::Activity {
+            repository,
+            branch,
+            cursor,
+            limit,
+        } => {
+            return platform::activity(
+                hub,
+                repository.take(),
+                branch.take(),
+                cursor.take(),
+                *limit,
+            )
+            .await;
+        }
+        LoreCommand::Access { repository } => {
+            return platform::repository_access(hub, std::mem::take(repository)).await;
+        }
         LoreCommand::Share {
             repository,
             person,
@@ -258,7 +308,7 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
             source, directory, ..
         } => {
             let target =
-                clone_target(hub, args.lore_remote.as_ref(), source, directory.take()).await?;
+                clone_target(hub, hub.lore_remote.as_ref(), source, directory.take()).await?;
             *source = target.0.to_string();
             *directory = Some(target.1);
         }
@@ -266,13 +316,37 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     }
     let json = hub.json;
     let interactive = hub.allows_interactive_login();
-    let headless = hub.profile == "computer";
+    let headless = hub.profile.as_deref() == Some("computer");
     let selected_hub = hub.hub.clone();
-    tokio::task::spawn_blocking(move || {
-        run_native(args, selected_hub.as_ref(), json, interactive, headless)
+    let selected_remote = hub.lore_remote.clone();
+    let wait = match &args.command {
+        LoreCommand::Push {
+            wait: Some(seconds),
+            ..
+        } => Some((Duration::from_secs(*seconds), hub.access()?.client().await?)),
+        _ => None,
+    };
+    let (output, status) = tokio::task::spawn_blocking(move || {
+        run_native(
+            args,
+            selected_hub.as_ref(),
+            selected_remote,
+            json,
+            interactive,
+            headless,
+        )
     })
     .await
-    .context("the native Lore command did not finish")?
+    .context("the native Lore command did not finish")??;
+    if let Some((timeout, client)) = wait {
+        output.check_status(status)?;
+        let receipt = output
+            .receipt()
+            .context("Lore reported no repository and revision to wait for")?;
+        let factory = platform::wait_for_revision(&client, &receipt, timeout).await;
+        return output.finish_wait(&receipt, factory, json);
+    }
+    output.finish(status, json)
 }
 
 async fn clone_target(
@@ -318,7 +392,7 @@ fn repository_url(server: &Url, repository: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn validate_remote(url: &Url, base: bool) -> Result<()> {
+pub fn validate_remote(url: &Url, base: bool) -> Result<()> {
     let local = match url.host() {
         Some(Host::Ipv4(address)) => address.is_loopback(),
         Some(Host::Ipv6(address)) => address.is_loopback(),
@@ -382,6 +456,71 @@ fn working_tree(cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+pub async fn checkout() -> Result<Option<Checkout>> {
+    let cwd = env::current_dir().context("find the current directory")?;
+    let Some(root) = working_tree(&cwd) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        check_virtual(&root)?;
+        lore::install_tls_profile()?;
+        ensure!(
+            !lore::will_use_service(),
+            "use an ordinary working tree with in-process Lore"
+        );
+        let mut globals = LoreGlobalArgs {
+            repository_path: path_value(&root)?,
+            working_directory: path_value(&root)?,
+            offline: 1,
+            ..Default::default()
+        };
+        globals
+            .validate()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let output = Output::default();
+        let status = lore::runtime().block_on(repository::status(
+            globals,
+            LoreRepositoryStatusArgs {
+                staged: 0,
+                scan: 0,
+                check_dirty: 0,
+                reset: 0,
+                sync_point: 0,
+                revision_only: 1,
+                count: 0,
+                paths: Default::default(),
+            },
+            output.callback(true),
+        ));
+        lore::shutdown();
+        output.check_status(status)?;
+        let checkout = output
+            .state
+            .lock()
+            .expect("Lore output lock poisoned")
+            .checkout
+            .clone();
+        checkout
+            .context("Lore did not report a current repository and branch")
+            .map(Some)
+    })
+    .await
+    .context("read the native Lore working tree")?
+}
+
+#[derive(Clone)]
+pub struct Checkout {
+    pub repository: String,
+    pub branch: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PushReceipt {
+    pub repository: String,
+    pub branch: String,
+    pub revision: String,
+}
+
 fn check_virtual(path: &Path) -> Result<()> {
     if let Ok(config) = lore_revision::repository::load_repository_config(path) {
         ensure!(
@@ -415,10 +554,11 @@ fn managed_remote() -> Option<Url> {
 fn run_native(
     args: LoreArgs,
     selected_hub: Option<&Url>,
+    selected_remote: Option<Url>,
     json: bool,
     interactive: bool,
     headless: bool,
-) -> Result<()> {
+) -> Result<(Output, i32)> {
     lore::install_tls_profile()?;
     ensure!(
         !lore::will_use_service(),
@@ -433,12 +573,18 @@ fn run_native(
         .ok()
         .and_then(|config| config.remote_url)
         .and_then(|remote| Url::parse(&remote).ok());
+    if let LoreCommand::Push { wait: Some(_), .. } = &args.command
+        && let Some(expected) = selected_remote.as_ref()
+    {
+        ensure!(
+            worktree_remote
+                .as_ref()
+                .is_some_and(|remote| same_authority(remote, expected)),
+            "the working tree's native Lore remote differs from this connection; select the context for this checkout before using --wait"
+        );
+    }
     let target = match &args.command {
-        LoreCommand::Login(login) => login
-            .remote
-            .clone()
-            .or(worktree_remote)
-            .or(args.lore_remote),
+        LoreCommand::Login(login) => login.remote.clone().or(worktree_remote).or(selected_remote),
         LoreCommand::Clone { source, .. } => Url::parse(source).ok(),
         LoreCommand::Init { remote, .. } => remote.clone(),
         _ => worktree_remote,
@@ -591,7 +737,7 @@ fn run_native(
         })
     });
     lore::shutdown();
-    output.finish(result?, json)
+    Ok((output, result?))
 }
 
 fn logout_issuer(issuer: Option<Url>, hub: Option<&Url>, worktree: &Path) -> Result<Option<Url>> {
@@ -850,7 +996,7 @@ async fn run_working_tree(
             )
             .await
         }
-        LoreCommand::Push { branch: name } => {
+        LoreCommand::Push { branch: name, .. } => {
             branch::push(
                 globals,
                 LoreBranchPushArgs {
@@ -879,7 +1025,7 @@ async fn run_working_tree(
         LoreCommand::Diff {
             from,
             to,
-            context,
+            unified,
             paths,
         } => {
             file::diff(
@@ -889,7 +1035,7 @@ async fn run_working_tree(
                     source_revision: from.into(),
                     target_revision: to.into(),
                     diff3: 0,
-                    context_lines: context,
+                    context_lines: unified,
                     ignore_whitespace_eol: 0,
                     ignore_whitespace_inline: 0,
                 },
@@ -935,6 +1081,8 @@ struct Output {
 struct OutputState {
     events: Vec<Value>,
     message: Option<String>,
+    checkout: Option<Checkout>,
+    pushed: Option<(String, PushReceipt)>,
 }
 
 impl Output {
@@ -973,17 +1121,23 @@ impl Output {
                     data,
                     format_args!("Cloned {} at {}", data.branch.as_str(), data.revision),
                 ),
-                LoreEvent::RepositoryStatusRevision(data) => state.record(
-                    json,
-                    "head",
-                    data,
-                    format_args!(
-                        "{}  {}  #{}",
-                        data.branch_name.as_str(),
-                        data.revision,
-                        data.revision_number
-                    ),
-                ),
+                LoreEvent::RepositoryStatusRevision(data) => {
+                    state.checkout = Some(Checkout {
+                        repository: data.repository.to_string(),
+                        branch: data.branch_name.to_string(),
+                    });
+                    state.record(
+                        json,
+                        "head",
+                        data,
+                        format_args!(
+                            "{}  {}  #{}",
+                            data.branch_name.as_str(),
+                            data.revision,
+                            data.revision_number
+                        ),
+                    );
+                }
                 LoreEvent::RepositoryStatusFile(data) => state.record(
                     json,
                     "file",
@@ -1065,6 +1219,17 @@ impl Output {
                     ),
                 ),
                 LoreEvent::BranchPush(data) => {
+                    if data.flag_link == 0 && data.flag_layer == 0 && !data.local_revision.is_zero()
+                    {
+                        state.pushed = Some((
+                            data.branch.to_string(),
+                            PushReceipt {
+                                repository: data.repository.to_string(),
+                                branch: data.branch_name.to_string(),
+                                revision: data.local_revision.to_string(),
+                            },
+                        ));
+                    }
                     // Show identifiers from this event, but leave the remote address off output.
                     let result = json!({
                         "repository": data.repository,
@@ -1080,24 +1245,74 @@ impl Output {
                         format_args!("{}  {}", data.branch_name.as_str(), data.local_revision),
                     );
                 }
+                LoreEvent::BranchPushRevisionPushEnd(data) => {
+                    if let Some((branch_id, receipt)) = &mut state.pushed
+                        && *branch_id == data.branch.to_string()
+                        && receipt.repository == data.repository.to_string()
+                    {
+                        receipt.revision = data.new_remote_revision.to_string();
+                    }
+                }
                 _ => {}
             }
         }))
     }
 
-    fn finish(self, status: i32, json: bool) -> Result<()> {
-        let state = self.state.lock().expect("Lore output lock poisoned");
+    fn check_status(&self, status: i32) -> Result<()> {
         if status != 0 {
+            let state = self.state.lock().expect("Lore output lock poisoned");
             let message = state
                 .message
                 .as_deref()
                 .unwrap_or("the Lore command failed");
             bail!("Lore status {status}: {message}");
         }
+        Ok(())
+    }
+
+    fn receipt(&self) -> Option<PushReceipt> {
+        self.state
+            .lock()
+            .expect("Lore output lock poisoned")
+            .pushed
+            .as_ref()
+            .map(|(_, receipt)| receipt.clone())
+    }
+
+    fn finish(self, status: i32, json: bool) -> Result<()> {
+        self.check_status(status)?;
         if json {
-            print_json(&json!({ "status": status, "events": state.events }))?;
+            print_json(
+                &json!({ "status": status, "events": self.state.lock().expect("Lore output lock poisoned").events }),
+            )?;
         }
         Ok(())
+    }
+
+    fn finish_wait(self, push: &PushReceipt, factory: Result<Value>, json: bool) -> Result<()> {
+        let state = self.state.lock().expect("Lore output lock poisoned");
+        match factory {
+            Ok(instance) if json => print_json(
+                &json!({"status": 0, "events": state.events, "push": push, "factory": instance}),
+            ),
+            Ok(_) => {
+                println!("Factory is serving {} on {}", push.revision, push.branch);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!(
+                    "pushed {} on {} in {}; {error}",
+                    push.revision, push.branch, push.repository
+                );
+                if json {
+                    print_json(
+                        &json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": message}}),
+                    )?;
+                    return Err(crate::CommandExit(1).into());
+                }
+                bail!("{message}");
+            }
+        }
     }
 }
 

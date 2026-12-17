@@ -68,6 +68,7 @@ fn in_a_computer(origin: &str, arguments: &[&str]) -> tokio::process::Command {
         .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
         .env_remove("VEOVEO_CLI_GRANT_DIRECTORY")
         .env_remove("VEOVEO_CLI_CONNECT")
+        .env_remove("VEOVEO_CLI_CONTEXT")
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", home)
         .env("VEOVEO_CLI_HUB", origin)
@@ -222,6 +223,18 @@ impl ServerHandler for RepositoryAndFactory {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
 
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let schema = json!({"type": "object"}).as_object().unwrap().clone();
+        Ok(rmcp::model::ListToolsResult::with_all_items(vec![
+            rmcp::model::Tool::new("console__factory", "Read Factory inventory", schema.clone()),
+            rmcp::model::Tool::new("repo__activity", "Read pushed changes", schema),
+        ]))
+    }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -236,6 +249,24 @@ impl ServerHandler for RepositoryAndFactory {
             }),
             "console__factory" if arguments.get("scope") == Some(&json!("own")) => {
                 self.factory.clone()
+            }
+            "console__computer" if arguments.is_empty() => {
+                json!({"computer": "fixture", "sandbox": "ready", "updated": {"from": "v1", "to": "v2"}})
+            }
+            "console__computer" if arguments.get("restart") == Some(&json!(true)) => {
+                json!({"computer": "fixture", "sandbox": "restarting"})
+            }
+            "repo__activity" if arguments.get("limit") == Some(&json!(3)) => {
+                json!({"pushes": [], "next": "fixture-cursor"})
+            }
+            "console__repository_access"
+                if arguments.get("repository")
+                    == Some(&json!("0123456789abcdef0123456789abcdef")) =>
+            {
+                json!({"repository": "0123456789abcdef0123456789abcdef", "access": []})
+            }
+            "console__status" if arguments.get("branch") == Some(&json!("main")) => {
+                json!({"appliedRevision": "fixture-revision", "repository": arguments["repository"]})
             }
             _ => {
                 return Err(ErrorData::invalid_params(
@@ -253,6 +284,8 @@ impl ServerHandler for RepositoryAndFactory {
 #[tokio::test]
 async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint() {
     let factory = json!({
+        "caller": "fixture-principal",
+        "routes": [],
         "repositories": [{
             "id": "0123456789abcdef0123456789abcdef",
             "title": "Fixture models",
@@ -355,4 +388,81 @@ async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint()
     let summary = String::from_utf8(human.stdout).unwrap();
     assert!(summary.contains("Fixture models") && summary.contains("main  healthy  sim"));
     assert!(!summary.contains("fixture-private-person"));
+
+    for (args, key, expected) in [
+        (&["whoami"][..], "caller", json!("fixture-principal")),
+        (&["status"][..], "caller", json!("fixture-principal")),
+        (
+            &["computer", "status"][..],
+            "updated",
+            json!({"from": "v1", "to": "v2"}),
+        ),
+        (&["computer", "restart"][..], "sandbox", json!("restarting")),
+        (
+            &["lore", "activity", "--limit", "3"][..],
+            "next",
+            json!("fixture-cursor"),
+        ),
+        (
+            &["lore", "access", "Fixture models"][..],
+            "access",
+            json!([]),
+        ),
+        (&["doctor"][..], "status", json!(0)),
+    ] {
+        let mut command = vec!["--json"];
+        command.extend_from_slice(args);
+        let output = in_a_computer(&origin, &command).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result[key], expected, "{args:?}: {result}");
+    }
+
+    let output = in_a_computer(&origin, &["--json", "capabilities", "pushed"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result,
+        json!([{ "name": "repo__activity", "description": "Read pushed changes" }])
+    );
+
+    let scratch = tempfile::TempDir::new().unwrap();
+    let local = |args: &[&str]| {
+        let mut command = in_a_computer(&origin, args);
+        command
+            .current_dir(scratch.path())
+            .env("LORE_GLOBAL_PATH", scratch.path().join("global"))
+            .env("LORE_AUTH_PATH", scratch.path().join("auth"))
+            .env("LORE_USE_SERVICE", "0");
+        command
+    };
+    let init = local(&["--json", "lore", "init", "work"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let repo: Value = serde_json::from_slice(&init.stdout).unwrap();
+    let status = local(&["--json", "factory", "status"])
+        .current_dir(scratch.path().join("work"))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let instance: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(instance["repository"], repo["events"][0]["data"]["id"]);
 }

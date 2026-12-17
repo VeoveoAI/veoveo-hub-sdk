@@ -40,7 +40,9 @@ From the SDK checkout with its pinned Rust toolchain, install the single native 
 ```sh
 cargo install --locked --path crates/veoveo-hub-sdk-cli
 veoveo --hub https://veoveo.example.com --interactive login
-veoveo tools
+veoveo whoami
+veoveo status
+veoveo capabilities factory
 veoveo factory list
 veoveo lore repositories
 ```
@@ -48,6 +50,24 @@ veoveo lore repositories
 Use your installation's public origin for the first sign-in. Subsequent commands
 use the single saved Hub for the selected profile. Set `--hub` or `VEOVEO_CLI_HUB`
 when you have multiple Hubs for that profile. `--hub` takes precedence.
+
+Save named connection defaults when you work with multiple installations.
+
+```sh
+veoveo context set work --hub https://veoveo.example.com --profile local \
+  --lore-remote grpcs://lore.example.com:41337
+veoveo context use work
+veoveo context show
+veoveo doctor
+veoveo --context work capabilities console__status --schema
+```
+
+`context list` and `context remove <name>` manage the local list. Contexts hold
+connection defaults. Each connection flag overrides its environment variable
+and each environment variable overrides the saved default. `--context` or
+`VEOVEO_CLI_CONTEXT` selects a context for one invocation. Sign-in stores grants
+by Hub origin and profile. The Computer's runtime continues to supply its own
+connection.
 
 The SDK checkout supplies the build flags and the dependency patches for embedded Lore.
 Builds need the platform's C toolchain and CMake when building AWS-LC from source.
@@ -64,7 +84,17 @@ veoveo lore branch create preview
 veoveo lore stage .
 veoveo lore commit -m "Update demo"
 veoveo lore push
+veoveo factory status
+veoveo factory logs
 ```
+
+Use `veoveo lore push --wait` when the branch serves a Factory instance under an
+existing watch. It waits for the exact pushed revision to serve. A plain `lore push`
+works for any native repository. Use `veoveo factory watch` explicitly to start
+watching the current repository.
+Use `veoveo factory select <server> --current` to explicitly select its branch.
+`lore activity`, `lore access <repository>`, and `computer status` read the relevant
+MCP tools. `computer restart` requests a restart of the caller's Computer.
 
 Agents can verify existing Hub and Lore sign-ins and inspect a working tree without
 opening a browser or waiting for approval. In a Computer the runtime supplies
@@ -72,6 +102,7 @@ the sign-ins.
 
 ```sh
 veoveo --non-interactive --json login
+veoveo --non-interactive --json doctor
 veoveo --non-interactive --json lore login
 veoveo --json lore status
 veoveo --json factory list
@@ -81,6 +112,25 @@ Redirected input or output and `--json` default to noninteractive. An agent can
 also set `VEOVEO_CLI_NON_INTERACTIVE=true`. Missing sign-ins exit with a
 `sign_in_required` error and the command to sign in. Lore uses terminal approval instructions when running in a
 Computer and keeps the Computer's managed owner credentials for its work.
+
+Generate a shell completion script with `veoveo completions zsh`, `veoveo
+completions bash`, `veoveo completions fish`, or `veoveo completions powershell`.
+
+Installation operators can inspect desired pins offline and use their existing
+installer to compare them with live state.
+
+```sh
+veoveo installation versions --repository /path/to/installation
+veoveo installation plan --repository /path/to/installation --private /path/to/private
+veoveo installation verify --repository /path/to/installation --private /path/to/private --json
+```
+
+`installation apply`, `installation recover --step <step>`, and `installation
+identity-check` delegate to `veoveo-installer`. Use `--installer` or
+`VEOVEO_INSTALLER` to select it. Delegated commands require `--private` or
+`VEOVEO_INSTALLER_PRIVATE`. Offline `installation versions` reads the public
+component lock directly. A plan exits 2 when there are differences or some state
+could not be read.
 
 Projects that use only the CLI package's Rust library can declare it with
 `default-features = false` to exclude the executable and native Lore dependency.

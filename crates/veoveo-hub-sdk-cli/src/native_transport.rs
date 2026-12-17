@@ -74,11 +74,15 @@ fn timings_enabled() -> bool {
     env::var_os("VEOVEO_CLI_LORE_TIMINGS").is_some_and(|value| value == "1")
 }
 
-pub fn http_failure(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
+pub fn http_failure(
+    error: &dyn std::error::Error,
+    timed_out: bool,
+    connection_error: bool,
+) -> &'static str {
+    if timed_out {
         return "request timed out";
     }
-    let mut cause = std::error::Error::source(error);
+    let mut cause = error.source();
     while let Some(error) = cause {
         if error.is::<rustls::Error>() {
             return "could not establish a verified TLS connection";
@@ -99,7 +103,7 @@ pub fn http_failure(error: &reqwest::Error) -> &'static str {
         }
         cause = error.source();
     }
-    if error.is_connect() {
+    if connection_error {
         "could not connect"
     } else {
         "request or response could not be completed"
@@ -192,7 +196,7 @@ impl Tunnel {
             .map_err(|error| {
                 anyhow::anyhow!(
                     "Hub Lore transport discovery {}; retry or check the Hub with veoveo doctor",
-                    http_failure(&error)
+                    http_failure(&error, error.is_timeout(), error.is_connect())
                 )
             })?;
         ensure!(
@@ -211,7 +215,7 @@ impl Tunnel {
         while let Some(part) = response.chunk().await.map_err(|error| {
             anyhow::anyhow!(
                 "could not read Hub Lore transport discovery: {}",
-                http_failure(&error)
+                http_failure(&error, error.is_timeout(), error.is_connect())
             )
         })? {
             ensure!(

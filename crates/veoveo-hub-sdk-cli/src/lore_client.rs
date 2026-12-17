@@ -881,9 +881,7 @@ fn run_native(
                     auth::logout(
                         globals,
                         LoreAuthLogoutArgs {
-                            auth_url: issuer
-                                .map(|url| lore_transport::auth::oidc::endpoint(url.as_str()))
-                                .into(),
+                            auth_url: issuer.map(|url| oidc::endpoint(url.as_str())).into(),
                             resource: Default::default(),
                             user_id: user.into(),
                         },
@@ -1047,7 +1045,9 @@ async fn verify_native_issuer(
 fn oidc_discovery_error(error: DiscoveryError) -> anyhow::Error {
     let reason = match error {
         DiscoveryError::Status { status, .. } => format!("returned HTTP {status}"),
-        DiscoveryError::Request { source, .. } => native_transport::http_failure(&source).into(),
+        DiscoveryError::Request { source, .. } => {
+            native_transport::http_failure(&source, source.is_timeout(), source.is_connect()).into()
+        }
         DiscoveryError::InvalidIssuer | DiscoveryError::InsecureIssuer { .. } => {
             "has an invalid or insecure issuer".into()
         }

@@ -201,24 +201,48 @@ a fresh human-approved native Lore device flow.
 
 ### Native transport through Hub
 
-A standalone `veoveo` connects to its selected Hub origin for both MCP and that
-installation's native Lore. A bearer-authenticated GET to `/lore/transport`
-reads the private native endpoint, issuer and strong ETag from a no-store response.
-The CLI sends that ETag in `If-Match` on each same-origin WebSocket upgrade
-with the `lore-grpc` subprotocol, without following redirects. One invocation claims a private local socket
-and runs the same `veoveo` executable with Lore's supported `LORE_UDS_SOCKET`
-connector. The socket carries native gRPC, and the parent bridges it through the
-authenticated same-origin connection. The parent owns the socket until the child
-exits and closes every forward with it. Lore records the private recipient and
-repository as its logical URL. The CLI records one canonical Hub origin in private
-checkout metadata and verifies that it matches the independently selected Hub
-before online operations or cwd-derived Factory commands. It compares the existing
-native remote to discovery before forwarding. A change to the selected Hub cannot
-retarget the checkout, including installations with equal private DNS names. The
-CLI requires the native server's advertised OIDC issuer and token-exchange issuer
-to match the discovered Hub issuer before it uses any native credentials.
-Offline Lore commands and Computers using their managed native remote do not
-open the transport. Lore's login and repository authorization remain native.
+A standalone CLI uses the selected Hub's public HTTPS origin for native Lore.
+An authenticated discovery request returns the private endpoint, issuer and a
+strong ETag in a no-store response. Each WebSocket upgrade presents the same Hub
+bearer and the discovered ETag. The Hub opens name-verified TLS with HTTP/2 to
+its one private Lore deployment. See the [Hub's native transport design](https://github.com/VeoveoAI/veoveo-hub/blob/main/crates/veoveo-hub/DESIGN.md#native-transport-through-the-public-origin).
+
+```mermaid
+sequenceDiagram
+    participant N as Embedded Lore in veoveo child
+    participant C as veoveo parent
+    participant H as Selected Hub public HTTPS origin
+    participant L as Private Lore gRPC endpoint
+
+    C->>H: GET /lore/transport with Hub bearer
+    H-->>C: Native endpoint, OIDC issuer and strong ETag
+    C->>H: WSS /lore/transport with Hub bearer, If-Match and lore-grpc
+    H->>L: Verify the fixed private endpoint over TLS and negotiate h2
+    H-->>C: 101 Switching Protocols
+    N->>C: Native HTTP/2 stream through a private local socket
+    C->>H: HTTP/2 bytes in binary WebSocket messages
+    H->>L: Native gRPC bytes, including native Lore credentials
+    L-->>H: gRPC result or native permission refusal
+    H-->>C: HTTP/2 bytes in binary WebSocket messages
+    C-->>N: Native gRPC response through the local socket
+```
+
+The Hub bearer admits the transport. Lore authenticates each native request and
+decides repository permissions. The child uses Lore's supported
+`LORE_UDS_SOCKET` connector. The parent owns the socket and closes the forwards
+when the child exits.
+
+A checkout records its private repository URL and the public Hub origin it came
+through. Before forwarding, the CLI checks both against independent Hub
+selection and discovery. It also checks the advertised native OIDC and
+token-exchange issuers before using native credentials. Offline commands stay
+local. A Computer uses its runtime's existing native connection.
+
+In a standalone CLI, `veoveo lore repositories` is an HTTPS
+`GET /lore/repositories` with the Hub bearer. It lists the repository IDs,
+names and access levels the Hub derives from the caller's grants. Clone by name
+can use this catalog to resolve the repository ID. File and revision operations
+use the native gRPC transport above.
 
 Native Lore authentication uses the remote’s announced OAuth device flow and stores its
 credentials through Lore’s own secure store, separate from the Hub MCP grant. The CLI
@@ -230,7 +254,6 @@ authority can receive the opaque managed reference. Other native operations repo
 refused credential instead of starting an interactive login. Offline commands require no Hub
 session. Native output in JSON is a status and the selected public Lore events, using the
 library’s event formats. Human output shows paths, status, diff text and revision data.
-Native commands consult Hub grants only when resolving a clone by name or calling a Hub command.
 Native library failure produces a nonzero process status. The client operates on ordinary
 working trees in-process using the public Lore API and links the fork’s native transport.
 Virtual mounts and their background service are outside the command surface.

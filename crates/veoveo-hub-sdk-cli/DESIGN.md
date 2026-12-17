@@ -181,14 +181,12 @@ revision cannot satisfy that wait. The wait uses bounded backoff, includes the p
 receipt in JSON, and reports matching failures or a timeout. No command implicitly
 changes a repository's watch or route selection.
 
-`--lore-remote` (or `VEOVEO_LORE_REMOTE`) names the installation’s native Lore server
-base URL. The repository’s recorded remote takes precedence for working-tree commands
-that use it. Clone targets can be given directly. Hub repository discovery identifies
-repository IDs, names and access levels. It grants no additional permissions. Directory
-selection derives a local name from the repository only when that name is a single safe
-path component. Mac and Windows users must be able to resolve and reach the native
-Lore gRPC endpoint and trust its certificate. Hub’s public MCP URL alone cannot serve
-native clone, sync or push.
+`VEOVEO_LORE_REMOTE` names the runtime's approved native server in a Computer.
+Standalone clients discover the selected Hub's server. `--lore-remote` can confirm
+that target or name an explicit loopback test endpoint. Hub repository discovery
+identifies repository IDs, names and access levels. It grants no additional
+permissions. Directory selection derives a local name from the repository only
+when that name is a single safe path component.
 
 Agent invocations use `--non-interactive` (also `VEOVEO_CLI_NON_INTERACTIVE=true`).
 Redirected stdin or stdout or `--json` selects noninteractive behavior by default.
@@ -200,6 +198,27 @@ a native listing. A listing can confirm a sign-in even when the caller holds no 
 With no verified sign-in, a noninteractive command returns a nonzero status and a JSON
 error when requested. It starts no browser or device grant. `--reauthenticate` asks for
 a fresh human-approved native Lore device flow.
+
+### Native transport through Hub
+
+A standalone `veoveo` connects to its selected Hub origin for both MCP and that
+installation's native Lore. A bearer-authenticated GET to `/lore/transport`
+reads the private native endpoint, issuer and strong ETag from a no-store response.
+The CLI sends that ETag in `If-Match` on each same-origin WebSocket upgrade
+with the `lore-grpc` subprotocol, without following redirects. One invocation claims a private local socket
+and runs the same `veoveo` executable with Lore's supported `LORE_UDS_SOCKET`
+connector. The socket carries native gRPC, and the parent bridges it through the
+authenticated same-origin connection. The parent owns the socket until the child
+exits and closes every forward with it. Lore records the private recipient and
+repository as its logical URL. The CLI records one canonical Hub origin in private
+checkout metadata and verifies that it matches the independently selected Hub
+before online operations or cwd-derived Factory commands. It compares the existing
+native remote to discovery before forwarding. A change to the selected Hub cannot
+retarget the checkout, including installations with equal private DNS names. The
+CLI requires the native server's advertised OIDC issuer and token-exchange issuer
+to match the discovered Hub issuer before it uses any native credentials.
+Offline Lore commands and Computers using their managed native remote do not
+open the transport. Lore's login and repository authorization remain native.
 
 Native Lore authentication uses the remote’s announced OAuth device flow and stores its
 credentials through Lore’s own secure store, separate from the Hub MCP grant. The CLI

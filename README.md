@@ -54,8 +54,7 @@ when you have multiple Hubs for that profile. `--hub` takes precedence.
 Save named connection defaults when you work with multiple installations.
 
 ```sh
-veoveo context set work --hub https://veoveo.example.com --profile local \
-  --lore-remote grpcs://lore.example.com:41337
+veoveo context set work --hub https://veoveo.example.com --profile local
 veoveo context use work
 veoveo context show
 veoveo doctor
@@ -71,13 +70,14 @@ connection.
 
 The SDK checkout supplies the build flags and the dependency patches for embedded Lore.
 Builds need the platform's C toolchain and CMake when building AWS-LC from source.
-A standalone client needs a network route and certificate trust for the installation's
-native Lore endpoint to clone or push. In a Veoveo Computer the environment already
-supplies the Hub and Lore endpoints and credentials.
+A standalone client uses the selected Hub's public URL for native Lore access.
+The first Lore sign-in uses the installation's native approval flow. Later commands
+reuse that session. In a Veoveo Computer the runtime supplies its native Lore
+connection and credentials.
 
 ```sh
-veoveo --interactive lore --lore-remote grpcs://lore.example.com:41337 login
-veoveo --hub https://veoveo.example.com lore --lore-remote grpcs://lore.example.com:41337 clone demo
+veoveo --interactive lore login
+veoveo lore clone demo
 cd demo
 veoveo lore status
 veoveo lore branch create preview

@@ -102,6 +102,8 @@ struct Ledger {
     codes_issued: u32,
     tokens_issued: u32,
     mcp_requests: u32,
+    lore_discoveries: u32,
+    lore_upgrades: u32,
 }
 
 struct Shared {
@@ -139,6 +141,7 @@ impl Fake {
         });
         let app = Router::new()
             .nest_service("/mcp/local", fixture_mcp(shared.clone()))
+            .route("/lore/transport", get(lore_transport))
             .route(
                 "/.well-known/oauth-protected-resource/mcp/local",
                 get(protected_resource),
@@ -165,6 +168,36 @@ impl Fake {
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.shared.ledger.lock().unwrap()
     }
+}
+
+async fn lore_transport(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    const ETAG: &str = "\"1111111111111111111111111111111111111111111111111111111111111111\"";
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|token| token.to_str().ok())
+        != Some("Bearer at-1")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if headers.contains_key(header::UPGRADE) {
+        assert_eq!(headers.get(header::IF_MATCH).unwrap(), ETAG);
+        assert_eq!(
+            headers.get(header::SEC_WEBSOCKET_PROTOCOL).unwrap(),
+            "lore-grpc"
+        );
+        shared.ledger.lock().unwrap().lore_upgrades += 1;
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    assert_eq!(headers.get(header::ACCEPT_ENCODING).unwrap(), "identity");
+    shared.ledger.lock().unwrap().lore_discoveries += 1;
+    (
+        [(header::CACHE_CONTROL, "no-store"), (header::ETAG, ETAG)],
+        Json(json!({
+            "endpoint": "grpcs://private-lore.invalid:41337",
+            "issuer": shared.base.join("oauth").unwrap(),
+        })),
+    )
+        .into_response()
 }
 
 fn fixture_mcp(shared: Arc<Shared>) -> Router {
@@ -1041,6 +1074,19 @@ async fn the_cli_signs_in_and_out() {
         let ledger = fake.ledger();
         assert!(ledger.mcp_requests > 0);
         assert_eq!(ledger.authorizations.len(), 1);
+        assert_eq!(ledger.code_exchanges.len(), 1);
+    }
+
+    let lore = command(&["--non-interactive", "--json", "lore", "login"])
+        .output()
+        .await
+        .unwrap();
+    let error = json_failure(lore, "command_failed");
+    assert!(error.contains("changed its native Lore target"), "{error}");
+    {
+        let ledger = fake.ledger();
+        assert_eq!(ledger.lore_discoveries, 1);
+        assert_eq!(ledger.lore_upgrades, 1);
         assert_eq!(ledger.code_exchanges.len(), 1);
     }
 

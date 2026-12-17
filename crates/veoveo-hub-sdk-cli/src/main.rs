@@ -24,6 +24,7 @@ use veoveo_types::{OAuthClientId, ResourceUri, ScopeName};
 mod context;
 mod installation;
 mod lore_client;
+mod native_transport;
 mod platform;
 
 const DEFAULT_HUB_ORIGIN: &str = "http://vv-hub.internal:8080";
@@ -34,7 +35,7 @@ const SIGN_IN_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 #[command(
     name = "veoveo",
     version,
-    after_help = "Examples\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo status\n  veoveo capabilities console\n  veoveo --non-interactive --json factory list\n  veoveo lore status"
+    after_help = "Examples\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo status\n  veoveo capabilities console\n  veoveo --non-interactive --json factory list\n  veoveo --interactive lore login\n  veoveo lore clone demo\n  veoveo lore status"
 )]
 struct Cli {
     #[command(flatten)]

@@ -324,7 +324,6 @@ pub async fn share_repository(
 }
 
 pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
-    let client = hub.access()?.client().await?;
     let (name, arguments) = match command {
         FactoryCommand::List { tenant } => (
             "console__factory",
@@ -358,7 +357,7 @@ pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
         FactoryCommand::Watch { repository } => {
             let repository = match repository {
                 Some(repository) => repository_id(hub, repository).await?,
-                None => current_checkout().await?.repository,
+                None => current_checkout(hub).await?.repository,
             };
             ("console__watch", json!({"repository": repository}))
         }
@@ -368,7 +367,7 @@ pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
             current,
         } => {
             let branch = if current {
-                Some(current_checkout().await?.branch)
+                Some(current_checkout(hub).await?.branch)
             } else {
                 branch
             };
@@ -378,6 +377,7 @@ pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
             )
         }
     };
+    let client = hub.access()?.client().await?;
     let result = tool(&client, name, arguments).await?;
     if name == "console__factory" && !hub.json {
         print_factory(&result)?;
@@ -416,8 +416,8 @@ async fn repository_id(hub: &HubArgs, name: String) -> Result<String> {
     Ok(repositories(hub).await?.resolve(&name)?.id.clone())
 }
 
-async fn current_checkout() -> Result<lore_client::Checkout> {
-    lore_client::checkout().await?.context(
+async fn current_checkout(hub: &HubArgs) -> Result<lore_client::Checkout> {
+    lore_client::checkout(hub).await?.context(
         "run from a native Lore working tree or provide the repository and branch explicitly",
     )
 }
@@ -427,14 +427,14 @@ async fn branch_target(
     repository: Option<String>,
     branch: Option<String>,
 ) -> Result<(String, String)> {
-    let repository = match repository {
-        Some(repository) => Some(repository_id(hub, repository).await?),
-        None => None,
-    };
     match (repository, branch) {
-        (Some(repository), Some(branch)) => Ok((repository, branch)),
+        (Some(repository), Some(branch)) => Ok((repository_id(hub, repository).await?, branch)),
         (repository, branch) => {
-            let checkout = current_checkout().await?;
+            let checkout = current_checkout(hub).await?;
+            let repository = match repository {
+                Some(repository) => Some(repository_id(hub, repository).await?),
+                None => None,
+            };
             anyhow::ensure!(
                 repository
                     .as_ref()

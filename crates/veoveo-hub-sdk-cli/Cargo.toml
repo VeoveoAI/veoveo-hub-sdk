@@ -17,7 +17,7 @@ required-features = ["native-lore"]
 
 [features]
 default = ["native-lore"]
-native-lore = ["dep:clap_complete", "dep:lore", "dep:lore-credential", "dep:lore-revision", "dep:open", "dep:tempfile", "dep:veoveo-installation-contract"]
+native-lore = ["dep:clap_complete", "dep:futures", "dep:lore", "dep:lore-credential", "dep:lore-revision", "dep:lore-transport", "dep:open", "dep:rustls", "dep:tempfile", "dep:tokio-tungstenite", "dep:veoveo-installation-contract"]
 
 [dependencies]
 veoveo-hub-sdk = { workspace = true, features = ["client-credentials"] }
@@ -27,17 +27,21 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 clap_complete = { version = "4.6.12", optional = true }
+futures = { workspace = true, optional = true }
 lore = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
 lore-credential = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
 lore-revision = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
+lore-transport = { git = "https://github.com/VeoveoAI/lore", rev = "0dd05f515dca206f8b034dd3c02a8f5c1347243a", optional = true }
 open = { version = "5.4.5", optional = true }
 reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile = { version = "3.27.0", optional = true }
 tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite = { version = "0.29.0", optional = true, features = ["rustls-tls-native-roots"] }
 url.workspace = true
 veoveo-installation-contract = { workspace = true, optional = true }
 

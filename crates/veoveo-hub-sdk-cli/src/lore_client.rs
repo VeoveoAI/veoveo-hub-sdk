@@ -30,7 +30,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use crate::{HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, platform, print_json};
+use crate::{
+    HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, native_transport, platform, print_json,
+};
 
 #[derive(Args)]
 pub struct LoreArgs {
@@ -55,8 +57,21 @@ impl LoreArgs {
                 | LoreCommand::Access { .. }
                 | LoreCommand::Login(_)
                 | LoreCommand::Logout { .. }
-                | LoreCommand::Push { wait: Some(_), .. }
-        ) || matches!(&self.command, LoreCommand::Clone { source, .. } if !source.contains("://"))
+                | LoreCommand::Clone { .. }
+                | LoreCommand::Init {
+                    remote: Some(_),
+                    ..
+                }
+                | LoreCommand::Push { .. }
+                | LoreCommand::Sync { .. }
+                | LoreCommand::Status { offline: false, .. }
+                | LoreCommand::Commit { offline: false, .. }
+                | LoreCommand::Branch(
+                    BranchCommand::List { remote: true, .. }
+                        | BranchCommand::Create { offline: false, .. }
+                        | BranchCommand::Switch { offline: false, .. }
+                )
+        )
     }
 }
 
@@ -304,21 +319,27 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
             )
             .await;
         }
-        LoreCommand::Clone {
-            source, directory, ..
-        } => {
-            let target =
-                clone_target(hub, hub.lore_remote.as_ref(), source, directory.take()).await?;
-            *source = target.0.to_string();
-            *directory = Some(target.1);
-        }
         _ => {}
+    }
+    let connection = match native_connection(hub, &args)? {
+        NativePlan::Local(connection) => connection,
+        NativePlan::Hub { access, expected } => {
+            return native_transport::run(access, &expected).await;
+        }
+    };
+    if let LoreCommand::Clone {
+        source, directory, ..
+    } = &mut args.command
+    {
+        let target =
+            clone_target(hub, connection.remote.as_ref(), source, directory.take()).await?;
+        *source = target.0.to_string();
+        *directory = Some(target.1);
     }
     let json = hub.json;
     let interactive = hub.allows_interactive_login();
     let headless = hub.profile.as_deref() == Some("computer");
     let selected_hub = hub.hub.clone();
-    let selected_remote = hub.lore_remote.clone();
     let wait = match &args.command {
         LoreCommand::Push {
             wait: Some(seconds),
@@ -330,7 +351,7 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
         run_native(
             args,
             selected_hub.as_ref(),
-            selected_remote,
+            connection,
             json,
             interactive,
             headless,
@@ -347,6 +368,147 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
         return output.finish_wait(&receipt, factory, json);
     }
     output.finish(status, json)
+}
+
+#[derive(Default)]
+struct NativeConnection {
+    remote: Option<Url>,
+    worker: Option<native_transport::Worker>,
+    offline: bool,
+}
+
+enum NativePlan {
+    Local(NativeConnection),
+    Hub {
+        access: veoveo_hub_sdk_cli::hub::HubAccess,
+        expected: Vec<Url>,
+    },
+}
+
+fn native_connection(hub: &HubArgs, args: &LoreArgs) -> Result<NativePlan> {
+    let cwd = env::current_dir().context("find the current directory")?;
+    let root = working_tree(
+        &args
+            .repository_path
+            .as_ref()
+            .map_or_else(|| cwd.clone(), |path| cwd.join(path)),
+    );
+    let worktree = root.as_ref().filter(|_| {
+        !matches!(
+            &args.command,
+            LoreCommand::Clone { .. } | LoreCommand::Init { .. }
+        )
+    });
+    let stored = worktree
+        .and_then(|root| lore_revision::repository::load_repository_config(root).ok())
+        .and_then(|config| config.remote_url)
+        .filter(|remote| !remote.is_empty());
+    let uses_remote = match &args.command {
+        LoreCommand::Login(_)
+        | LoreCommand::Clone { .. }
+        | LoreCommand::Init {
+            remote: Some(_), ..
+        }
+        | LoreCommand::Push { .. }
+        | LoreCommand::Sync { .. } => true,
+        LoreCommand::Logout { issuer: None, .. } => true,
+        LoreCommand::Status { offline: false, .. }
+        | LoreCommand::Commit { offline: false, .. }
+        | LoreCommand::Branch(
+            BranchCommand::List { remote: true, .. }
+            | BranchCommand::Create { offline: false, .. }
+            | BranchCommand::Switch { offline: false, .. },
+        ) => stored.is_some(),
+        _ => false,
+    };
+    if !uses_remote {
+        return Ok(NativePlan::Local(NativeConnection {
+            offline: true,
+            ..Default::default()
+        }));
+    }
+    let stored = stored
+        .as_deref()
+        .map(Url::parse)
+        .transpose()
+        .context("the working tree names an invalid native Lore remote")?;
+    let explicit = match &args.command {
+        LoreCommand::Clone { source, .. } if source.contains("://") => {
+            Some(Url::parse(source).context("invalid native Lore URL")?)
+        }
+        LoreCommand::Init { remote, .. } => remote.clone(),
+        LoreCommand::Login(login) => login.remote.clone(),
+        _ => None,
+    };
+    let mut expected = Vec::new();
+    expected.extend(stored.iter().cloned());
+    expected.extend(explicit.iter().cloned());
+    expected.extend(hub.lore_remote.iter().cloned());
+    let chosen = explicit
+        .as_ref()
+        .or(stored.as_ref())
+        .or(hub.lore_remote.as_ref());
+    let bound = worktree
+        .map(|root| native_transport::bound_hub(root))
+        .transpose()?
+        .flatten();
+    let managed = managed_remote().filter(|_| {
+        hub.bearer_env.is_some()
+            && (hub.profile.as_deref() == Some("computer")
+                || environment("LORE_ACCESS_TOKEN")
+                    .is_some_and(|token| token.starts_with("openshell:")))
+    });
+    if let Some(remote) = managed {
+        if let Some(root) = worktree.filter(|_| bound.is_some()) {
+            native_transport::require_bound_hub(root, &hub.access()?.hub)?;
+        }
+        for target in &expected {
+            native_transport::require_recipient(target, &remote)?;
+        }
+        return Ok(NativePlan::Local(NativeConnection {
+            remote: Some(remote),
+            ..Default::default()
+        }));
+    }
+    if bound.is_none() {
+        if let Some(direct) = chosen.filter(|url| is_loopback(url)) {
+            return Ok(NativePlan::Local(NativeConnection {
+                remote: Some(direct.clone()),
+                ..Default::default()
+            }));
+        }
+        if worktree.is_some()
+            && stored.is_some()
+            && !matches!(
+                &args.command,
+                LoreCommand::Login(_) | LoreCommand::Logout { .. }
+            )
+        {
+            bail!(
+                "this checkout has no Hub binding; clone it again through its Hub to use native network operations"
+            );
+        }
+    }
+    let access = hub.access()?;
+    if let Some(bound) = bound {
+        ensure!(
+            bound.origin() == access.hub.origin(),
+            "this checkout belongs to {}; select that Hub or clone another checkout",
+            bound.origin().ascii_serialization()
+        );
+    }
+    if let Some(worker) = native_transport::Worker::read()? {
+        worker.verify(hub)?;
+        for remote in &expected {
+            native_transport::require_recipient(remote, &worker.target.endpoint)?;
+        }
+        return Ok(NativePlan::Local(NativeConnection {
+            remote: Some(worker.target.endpoint.clone()),
+            worker: Some(worker),
+            offline: false,
+        }));
+    }
+    Ok(NativePlan::Hub { access, expected })
 }
 
 async fn clone_target(
@@ -367,7 +529,7 @@ async fn clone_target(
     }
 
     let server =
-        server.context("set --lore-remote or VEOVEO_LORE_REMOTE to clone by name or ID")?;
+        server.context("the selected Hub or Computer did not provide a native Lore endpoint")?;
     if source.len() == 32 && source.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let directory = directory.map_or_else(|| default_directory(source), Ok)?;
         return Ok((repository_url(server, source)?, directory));
@@ -392,8 +554,8 @@ fn repository_url(server: &Url, repository: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub fn validate_remote(url: &Url, base: bool) -> Result<()> {
-    let local = match url.host() {
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
         Some(Host::Ipv4(address)) => address.is_loopback(),
         Some(Host::Ipv6(address)) => address.is_loopback(),
         Some(Host::Domain(host)) => {
@@ -403,11 +565,14 @@ pub fn validate_remote(url: &Url, base: bool) -> Result<()> {
                     .is_ok_and(|address| address.is_loopback())
         }
         None => false,
-    };
+    }
+}
+
+pub fn validate_remote(url: &Url, base: bool) -> Result<()> {
     ensure!(
         url.has_host()
             && (matches!(url.scheme(), "grpcs" | "lores")
-                || (local && matches!(url.scheme(), "grpc" | "lore"))),
+                || (is_loopback(url) && matches!(url.scheme(), "grpc" | "lore"))),
         "use a secure grpcs:// or lores:// Lore URL; plaintext is only supported on loopback",
     );
     ensure!(
@@ -456,13 +621,27 @@ fn working_tree(cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub async fn checkout() -> Result<Option<Checkout>> {
+pub async fn checkout(hub: &HubArgs) -> Result<Option<Checkout>> {
     let cwd = env::current_dir().context("find the current directory")?;
     let Some(root) = working_tree(&cwd) else {
         return Ok(None);
     };
+    check_virtual(&root)?;
+    if native_transport::bound_hub(&root)?.is_some() {
+        native_transport::require_bound_hub(&root, &hub.access()?.hub)?;
+    } else if let Ok(config) = lore_revision::repository::load_repository_config(&root)
+        && let Some(remote) = config
+            .remote_url
+            .and_then(|remote| Url::parse(&remote).ok())
+        && !is_loopback(&remote)
+        && !managed_remote()
+            .is_some_and(|managed| hub.bearer_env.is_some() && same_authority(&remote, &managed))
+    {
+        bail!(
+            "this checkout has no Hub binding; supply the repository and branch explicitly or clone again through its Hub"
+        );
+    }
     tokio::task::spawn_blocking(move || {
-        check_virtual(&root)?;
         lore::install_tls_profile()?;
         ensure!(
             !lore::will_use_service(),
@@ -535,7 +714,7 @@ fn environment(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
-fn same_authority(first: &Url, second: &Url) -> bool {
+pub fn same_authority(first: &Url, second: &Url) -> bool {
     // The native schemes have opaque URL origins, so compare their components.
     first.scheme() == second.scheme()
         && first.port() == second.port()
@@ -554,7 +733,7 @@ fn managed_remote() -> Option<Url> {
 fn run_native(
     args: LoreArgs,
     selected_hub: Option<&Url>,
-    selected_remote: Option<Url>,
+    connection: NativeConnection,
     json: bool,
     interactive: bool,
     headless: bool,
@@ -574,7 +753,7 @@ fn run_native(
         .and_then(|config| config.remote_url)
         .and_then(|remote| Url::parse(&remote).ok());
     if let LoreCommand::Push { wait: Some(_), .. } = &args.command
-        && let Some(expected) = selected_remote.as_ref()
+        && let Some(expected) = connection.remote.as_ref()
     {
         ensure!(
             worktree_remote
@@ -583,8 +762,21 @@ fn run_native(
             "the working tree's native Lore remote differs from this connection; select the context for this checkout before using --wait"
         );
     }
+    let bound_destination = match &args.command {
+        LoreCommand::Clone { directory, .. } => directory.as_ref().map(|path| cwd.join(path)),
+        LoreCommand::Init {
+            directory,
+            remote: Some(_),
+            ..
+        } => Some(cwd.join(directory)),
+        _ => None,
+    };
     let target = match &args.command {
-        LoreCommand::Login(login) => login.remote.clone().or(worktree_remote).or(selected_remote),
+        LoreCommand::Login(login) => login
+            .remote
+            .clone()
+            .or(worktree_remote)
+            .or(connection.remote),
         LoreCommand::Clone { source, .. } => Url::parse(source).ok(),
         LoreCommand::Init { remote, .. } => remote.clone(),
         _ => worktree_remote,
@@ -603,8 +795,10 @@ fn run_native(
         args.command,
         LoreCommand::Login(_) | LoreCommand::Logout { .. }
     );
-    let include_environment_credentials =
-        !auth_sensitive && (!opaque_reference || same_managed_authority);
+    let include_environment_credentials = connection.worker.is_none()
+        && !connection.offline
+        && !auth_sensitive
+        && (!opaque_reference || same_managed_authority);
     let identity = if opaque_reference && same_managed_authority && !auth_sensitive {
         owner.clone().or(args.identity)
     } else {
@@ -624,21 +818,28 @@ fn run_native(
         } else {
             Default::default()
         },
+        offline: connection.offline.into(),
         ..Default::default()
     };
+    if connection.worker.is_some() {
+        globals.auth_mode = lore_revision::auth::AuthMode::Oidc;
+    }
     globals
         .validate()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let output = Output::default();
     let events = output.callback(json);
     let result = lore::runtime().block_on(async {
+        if let Some(worker) = &connection.worker {
+            verify_native_issuer(worker, globals.clone()).await?;
+        }
         Ok::<_, anyhow::Error>(match args.command {
             LoreCommand::Login(login) => {
                 check_virtual(Path::new(globals.repository_path()))?;
                 let remote =
-                    target.context("provide a native Lore URL or set VEOVEO_LORE_REMOTE")?;
+                    target.context("the selected Hub did not provide a native Lore endpoint")?;
                 validate_remote(&remote, matches!(remote.path(), "" | "/"))?;
-                let managed_identity = if managed {
+                let managed_identity = if managed && connection.worker.is_none() {
                     owner.zip(access_token)
                 } else {
                     None
@@ -654,8 +855,11 @@ fn run_native(
                 run_login(globals, &remote, login, managed_identity, &output, mode).await?
             }
             LoreCommand::Logout { issuer, user } => {
-                let issuer =
-                    logout_issuer(issuer, selected_hub, Path::new(globals.repository_path()))?;
+                let issuer = if let Some(worker) = &connection.worker {
+                    Some(worker.target.issuer.clone())
+                } else {
+                    logout_issuer(issuer, selected_hub, Path::new(globals.repository_path()))?
+                };
                 if let Some(url) = &issuer {
                     crate::check_http_origin(url)?;
                 }
@@ -665,7 +869,9 @@ fn run_native(
                     auth::logout(
                         globals,
                         LoreAuthLogoutArgs {
-                            auth_url: issuer.map(|url| url.to_string()).into(),
+                            auth_url: issuer
+                                .map(|url| lore_transport::auth::oidc::endpoint(url.as_str()))
+                                .into(),
                             resource: Default::default(),
                             user_id: user.into(),
                         },
@@ -737,7 +943,81 @@ fn run_native(
         })
     });
     lore::shutdown();
-    Ok((output, result?))
+    let status = result?;
+    if status == 0
+        && let Some((worker, directory)) = connection.worker.zip(bound_destination)
+    {
+        let recorded = lore_revision::repository::load_repository_config(&directory)
+            .ok()
+            .and_then(|config| config.remote_url)
+            .and_then(|url| Url::parse(&url).ok())
+            .context("the native checkout did not record its Lore remote")?;
+        native_transport::require_recipient(&recorded, &worker.target.endpoint)?;
+        native_transport::bind(&directory, &worker.hub)?;
+    }
+    Ok((output, status))
+}
+
+async fn verify_native_issuer(
+    worker: &native_transport::Worker,
+    globals: LoreGlobalArgs,
+) -> Result<()> {
+    let context = Arc::new(ExecutionContext::new_client(
+        globals,
+        EventDispatcher::new(None),
+    ));
+    let check = LORE_CONTEXT.scope(context, async {
+        let (url, protocol) = lore_transport::parse(worker.target.endpoint.as_str())
+            .map_err(|_| anyhow::anyhow!("read the Hub's advertised native Lore endpoint"))?;
+        let environment = protocol
+            .environment(std::sync::Weak::new(), url.as_str())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("read the native Lore environment through the selected Hub")
+            })?;
+        let config = environment
+            .get()
+            .await
+            .map_err(|_| anyhow::anyhow!("read the native Lore authentication settings"))?;
+        let oidc = config
+            .oidc
+            .context("the native Lore server does not advertise the selected Hub's OIDC issuer")?;
+        let expected = worker.target.issuer.as_str().trim_end_matches('/');
+        ensure!(
+            oidc.issuer.trim_end_matches('/') == expected
+                && oidc
+                    .token_exchange_issuer
+                    .as_deref()
+                    .is_none_or(|issuer| issuer.trim_end_matches('/') == expected),
+            "the native Lore authentication issuer differs from the selected Hub's discovery"
+        );
+        let discovery =
+            lore_transport::auth::oidc::discovery::discover(worker.target.issuer.as_str())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("discover the selected Hub's native Lore OIDC endpoints")
+                })?;
+        for endpoint in [
+            Some(discovery.token_endpoint.as_str()),
+            discovery.device_authorization_endpoint.as_deref(),
+            discovery.revocation_endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let endpoint = Url::parse(endpoint)
+                .map_err(|_| anyhow::anyhow!("invalid native Lore OIDC endpoint"))?;
+            crate::check_http_origin(&endpoint)?;
+            ensure!(
+                endpoint.origin() == worker.hub.origin(),
+                "a native Lore OIDC endpoint is outside the selected Hub's origin"
+            );
+        }
+        Ok(())
+    });
+    tokio::time::timeout(SIGN_IN_CHECK_TIMEOUT, check)
+        .await
+        .context("timed out verifying the native Lore authentication issuer")?
 }
 
 fn logout_issuer(issuer: Option<Url>, hub: Option<&Url>, worktree: &Path) -> Result<Option<Url>> {
@@ -904,7 +1184,7 @@ async fn run_working_tree(
             offline,
             paths,
         } => {
-            globals.offline = offline.into();
+            globals.offline = (globals.offline() || offline).into();
             repository::status(
                 globals,
                 LoreRepositoryStatusArgs {
@@ -942,7 +1222,7 @@ async fn run_working_tree(
                 !message.trim().is_empty(),
                 "the commit message cannot be empty"
             );
-            globals.offline = offline.into();
+            globals.offline = (globals.offline() || offline).into();
             revision::commit(
                 globals,
                 LoreRevisionCommitArgs {
@@ -965,7 +1245,7 @@ async fn run_working_tree(
             .await
         }
         LoreCommand::Branch(BranchCommand::Create { name, offline }) => {
-            globals.offline = offline.into();
+            globals.offline = (globals.offline() || offline).into();
             branch::create(
                 globals,
                 LoreBranchCreateArgs {
@@ -983,7 +1263,7 @@ async fn run_working_tree(
             revision,
             offline,
         }) => {
-            globals.offline = offline.into();
+            globals.offline = (globals.offline() || offline).into();
             branch::switch(
                 globals,
                 LoreBranchSwitchArgs {

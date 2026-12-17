@@ -46,7 +46,8 @@ impl Scratch {
         let output = self.command().arg("--json").args(args).output().unwrap();
         assert!(
             output.status.success(),
-            "{args:?}: {}",
+            "{args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -121,6 +122,65 @@ fn ordinary_working_tree_uses_the_embedded_library_with_an_empty_path() {
         "--offline",
     ]);
     assert!(!missing.status.success());
+}
+
+#[test]
+fn a_bound_checkout_refuses_another_hub_before_native_or_factory_requests() {
+    let scratch = Scratch::new();
+    scratch.json(&["lore", "init", "repo"]);
+    let repo = scratch.0.join("repo");
+    fs::write(
+        repo.join(".lore/veoveo-hub-origin"),
+        "https://first.example.test\n",
+    )
+    .unwrap();
+    scratch.json(&["lore", "--repository-path", "repo", "status", "--offline"]);
+
+    for arguments in [
+        &["lore", "push", "--wait"][..],
+        &["lore", "login", "grpc://127.0.0.1:1"][..],
+        &["factory", "status"][..],
+    ] {
+        let output = scratch
+            .command()
+            .current_dir(&repo)
+            .args(["--json", "--hub", "https://second.example.test"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert!(output.stderr.is_empty());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("this checkout belongs to https://first.example.test"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_remote_does_not_prevent_explicit_offline_reads() {
+    let scratch = Scratch::new();
+    scratch.json(&["lore", "init", "repo"]);
+    let path = scratch.0.join("repo/.lore/config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    assert!(config.contains("remote_url = \"\""));
+    fs::write(
+        &path,
+        config.replace("remote_url = \"\"", "remote_url = \"malformed-fixture\""),
+    )
+    .unwrap();
+    scratch.json(&["lore", "--repository-path", "repo", "status", "--offline"]);
+    let output = scratch.run(&["--json", "lore", "--repository-path", "repo", "status"]);
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["error"]["message"],
+        "the working tree names an invalid native Lore remote"
+    );
 }
 
 #[test]

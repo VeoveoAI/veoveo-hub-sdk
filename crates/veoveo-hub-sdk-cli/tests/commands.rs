@@ -136,7 +136,7 @@ fn contexts_supply_defaults_but_explicit_origins_win_and_runtime_cannot_be_retar
         clone["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("set --lore-remote")
+            .contains("https://override.example.com")
     );
     let managed = answer(
         cli(

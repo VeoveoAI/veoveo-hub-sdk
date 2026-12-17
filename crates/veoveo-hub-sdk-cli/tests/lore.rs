@@ -23,17 +23,25 @@ impl Scratch {
         command
             .current_dir(&self.0)
             .env("PATH", "")
+            .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("LORE_GLOBAL_PATH", self.0.join("global"))
             .env("LORE_AUTH_PATH", self.0.join("auth"))
             .env("LORE_AUTH_STORE", "fallback")
             .env("LORE_USE_SERVICE", "0")
+            .env("VEOVEO_CLI_GRANT_DIRECTORY", self.0.join("hub-grants"))
             .env_remove("LORE_SERVICE_EXECUTABLE")
+            .env_remove("LORE_UDS_SOCKET")
+            .env_remove("_VEOVEO_NATIVE_WORKER")
             .env_remove("LORE_IDENTITY_TOKEN")
             .env_remove("LORE_IDENTITY")
             .env_remove("LORE_ACCESS_TOKEN")
             .env_remove("VEOVEO_CLI_BEARER_ENV")
             .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
             .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
+            .env_remove("VEOVEO_CLI_HUB")
+            .env_remove("VEOVEO_CLI_PROFILE")
+            .env_remove("VEOVEO_CLI_CONTEXT")
+            .env_remove("VEOVEO_CLI_CONNECT")
             .env_remove("VEOVEO_LORE_REMOTE");
         command
     }
@@ -181,6 +189,85 @@ fn a_malformed_remote_does_not_prevent_explicit_offline_reads() {
         result["error"]["message"],
         "the working tree names an invalid native Lore remote"
     );
+}
+
+#[test]
+fn stage_uses_the_managed_recipient_unless_explicitly_offline() {
+    let scratch = Scratch::new();
+    scratch.json(&["lore", "init", "repo"]);
+    let worktree = scratch.0.join("repo");
+    fs::write(worktree.join("marker.txt"), b"local fixture\n").unwrap();
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let managed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config_path = worktree.join(".lore/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let foreign_url = format!("grpc://{}", foreign.local_addr().unwrap());
+    fs::write(
+        config_path,
+        config.replace(
+            "remote_url = \"\"",
+            &format!("remote_url = \"{foreign_url}\""),
+        ),
+    )
+    .unwrap();
+
+    let stage = |flags: &[&str]| {
+        scratch
+            .command()
+            .args(["--json", "lore", "--repository-path", "repo", "stage"])
+            .args(flags)
+            .arg("marker.txt")
+            .env("VEOVEO_CLI_PROFILE", "computer")
+            .env("VEOVEO_CLI_BEARER_ENV", "FIXTURE_HUB_REFERENCE")
+            .env(
+                "FIXTURE_HUB_REFERENCE",
+                "openshell:resolve:env:FIXTURE_HUB_REFERENCE",
+            )
+            .env(
+                "LORE_ACCESS_TOKEN",
+                "openshell:resolve:env:LORE_ACCESS_TOKEN",
+            )
+            .env("LORE_IDENTITY", "fixture-owner")
+            .env(
+                "VEOVEO_LORE_REMOTE",
+                format!("grpc://{}", managed.local_addr().unwrap()),
+            )
+            .output()
+            .unwrap()
+    };
+
+    let refused = stage(&[]);
+    assert_eq!(refused.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("native Lore remote differs")
+    );
+
+    let offline = stage(&["--offline"]);
+    assert!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stdout)
+    );
+    let staged: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert!(
+        staged["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["kind"] == "file" && event["data"]["path"] == "marker.txt" }),
+        "{staged}"
+    );
+    for listener in [foreign, managed] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]
@@ -335,6 +422,147 @@ fn native_branch_switch_restores_the_requested_branch_and_its_committed_bytes() 
         "preview",
     ]);
     assert_eq!(fs::read(fixture).unwrap(), b"preview branch\n");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires VEOVEO_TEST_LORE_SERVER pointing to the pinned loreserver binary"]
+fn a_materialized_clone_can_stage_and_commit_with_the_native_server_stopped() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        process::{Child, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let scratch = Scratch::new();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    let config = scratch.0.join("server-config");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("local.toml"),
+        format!(
+            r#"[server.grpc]
+enabled = true
+host = "127.0.0.1"
+port = {}
+[server.grpc_internal]
+enabled = false
+[server.quic]
+enabled = false
+[server.quic_internal]
+enabled = false
+[server.http]
+enabled = false
+[immutable_store]
+mode = "local"
+[mutable_store]
+mode = "local"
+[lock_store]
+mode = "local"
+"#,
+            address.port(),
+        ),
+    )
+    .unwrap();
+    let executable = PathBuf::from(std::env::var_os("VEOVEO_TEST_LORE_SERVER").unwrap());
+    assert!(executable.is_absolute() && executable.is_file());
+    drop(reservation);
+    let mut server = Server(
+        Command::new(executable)
+            .current_dir(&scratch.0)
+            .env_clear()
+            .env("HOME", &scratch.0)
+            .env("LORE_GLOBAL_PATH", scratch.0.join("server-global"))
+            .env("LORE_AUTH_PATH", scratch.0.join("server-auth"))
+            .env("LORE_CONFIG_PATH", &config)
+            .arg("--config")
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(server.0.try_wait().unwrap().is_none(), "Lore server exited");
+        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < ready, "Lore server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let remote = format!("grpc://{address}/offline-stage-fixture");
+    let lore = |args: &[&str]| {
+        let mut command = vec!["lore", "--identity", "fixture-author"];
+        command.extend_from_slice(args);
+        scratch.json(&command)
+    };
+    lore(&["init", "source", "--remote", &remote]);
+    fs::write(
+        scratch.0.join("source/original.txt"),
+        b"published fixture\n",
+    )
+    .unwrap();
+    lore(&["--repository-path", "source", "stage", "."]);
+    let original = lore(&[
+        "--repository-path",
+        "source",
+        "commit",
+        "--offline",
+        "-m",
+        "Seed fixture",
+    ]);
+    lore(&["--repository-path", "source", "push"]);
+    let cloned = lore(&["clone", &remote, "checkout"]);
+    assert_eq!(
+        cloned["events"][0]["data"]["revision"],
+        original["events"][0]["data"]["revision"]
+    );
+    assert_eq!(
+        fs::read(scratch.0.join("checkout/original.txt")).unwrap(),
+        b"published fixture\n"
+    );
+    drop(server);
+    assert!(TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
+
+    fs::write(scratch.0.join("checkout/marker.txt"), b"offline fixture\n").unwrap();
+    let staged = lore(&[
+        "--repository-path",
+        "checkout",
+        "stage",
+        "--offline",
+        "marker.txt",
+    ]);
+    assert!(
+        staged["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["kind"] == "file" && event["data"]["path"] == "marker.txt" }),
+        "{staged}"
+    );
+    let commit = lore(&[
+        "--repository-path",
+        "checkout",
+        "commit",
+        "--offline",
+        "-m",
+        "Offline marker",
+    ]);
+    let new_revision = &commit["events"][0]["data"]["revision"];
+    assert!(new_revision.is_string());
+    assert_ne!(new_revision, &original["events"][0]["data"]["revision"]);
 }
 
 #[test]

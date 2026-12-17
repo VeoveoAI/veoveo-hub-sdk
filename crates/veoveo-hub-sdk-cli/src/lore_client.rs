@@ -72,6 +72,7 @@ impl LoreArgs {
                 | LoreCommand::Push { .. }
                 | LoreCommand::Sync { .. }
                 | LoreCommand::Status { offline: false, .. }
+                | LoreCommand::Stage { offline: false, .. }
                 | LoreCommand::Commit { offline: false, .. }
                 | LoreCommand::Branch(
                     BranchCommand::List { remote: true, .. }
@@ -170,6 +171,9 @@ enum LoreCommand {
         /// Use the recorded dirty state in directories.
         #[arg(long)]
         no_scan: bool,
+        /// Stage using only local data, without contacting the remote.
+        #[arg(long)]
+        offline: bool,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
@@ -421,6 +425,7 @@ fn native_connection(hub: &HubArgs, args: &LoreArgs) -> Result<NativePlan> {
         | LoreCommand::Sync { .. } => true,
         LoreCommand::Logout { issuer: None, .. } => true,
         LoreCommand::Status { offline: false, .. }
+        | LoreCommand::Stage { offline: false, .. }
         | LoreCommand::Commit { offline: false, .. }
         | LoreCommand::Branch(
             BranchCommand::List { remote: true, .. }
@@ -929,6 +934,8 @@ fn run_native(
                 let directory = cwd.join(directory.context("the Lore clone needs a destination")?);
                 check_virtual(&directory)?;
                 globals.repository_path = path_value(&directory)?;
+                // Clone still connects to the selected remote and prepares metadata for local edits.
+                globals.offline = 1;
                 let started = Instant::now();
                 let status = repository::clone(
                     globals,
@@ -1303,6 +1310,7 @@ async fn run_working_tree(
             scan,
             no_scan,
             paths,
+            ..
         } => {
             file::stage(
                 globals,

@@ -92,6 +92,10 @@ veoveo factory status
 veoveo factory logs
 ```
 
+Use `veoveo lore stage --offline .` when working without a connection. New
+clones prepare the metadata needed for local staging. A plain `lore stage` in
+a remote checkout can read metadata from the configured Lore deployment.
+
 Set `VEOVEO_CLI_LORE_TIMINGS=1` to include native connection and sign-in phase
 durations on stderr.
 

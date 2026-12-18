@@ -39,9 +39,8 @@ These rules apply to veoveo-hub-sdk.
   its own lockfile, whatever the libraries it uses require. When raising a
   minimum or updating a lockfile entry, verify the latest stable release at its source.
   veoveo-core is pinned to one revision for every core crate.
-- Run `docker build --target check .` on Linux before pushing, and on macOS too when a
-  change affects building or running there, such as the Dockerfile's development stage
-  or platform-specific code. The `check`
+- Docker can run the component checks with `docker build --target check .`. Choose checks
+  and platforms to suit the task. The `check`
   and `cli-build` stages keep Cargo's registry, its Git checkouts and the workspace
   `target/` in BuildKit cache mounts, so consecutive checks reuse compiled crates. These
   caches live only in the build host's BuildKit, are built by the operator from our own

@@ -184,7 +184,9 @@ Follow the [server authoring guide](docs/SERVER_AUTHORING.md) for the exact role
 of traits, attributes, typestate builders, paging and deployment registration,
 including which wire fields belong to MCP and which belong to Veoveo.
 
-## Gate
+## Checks
+
+Docker is a recommended option for running component checks.
 
 ```sh
 docker build --target check .

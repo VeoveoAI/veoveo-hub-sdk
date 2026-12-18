@@ -178,6 +178,19 @@ the diagnostic checks and the human-readable plan before making changes.
 Projects that use only the CLI package's Rust library can declare it with
 `default-features = false` to exclude the executable and native Lore dependency.
 
+## Qualify an installed CLI
+
+The ignored installed CLI integration tests exercise caller diagnostics, repository
+access and exact native clone contents, as well as operator installation doctor,
+preflight and scoped plan. They accept independent binary and revision references
+and reuse the selected caller's existing sign-in, including managed Computers.
+
+Three additional explicitly opted-in tests use a disposable private watched fixture
+for exact Lore-to-Factory publication, reader push denial and restricted repository
+access. Follow the [qualification guide](crates/veoveo-hub-sdk-cli/tests/installed_qualification/README.md)
+for fixture preparation, the five commands, input requirements, and sanitized
+evidence.
+
 ## Features
 
 | Feature of `veoveo-hub-sdk` | Gives | Pulls in |

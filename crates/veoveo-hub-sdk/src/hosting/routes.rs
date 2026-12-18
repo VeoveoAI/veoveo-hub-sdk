@@ -26,6 +26,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::{
+    any::TypeId,
     collections::{BTreeMap, BTreeSet},
     future::Future,
     marker::PhantomData,
@@ -315,12 +316,42 @@ struct AppLink {
 
 use crate::definition::TemplateRead;
 
+struct ResourceMetaLink {
+    uri: veoveo_types::ResourceUri,
+    policy: RoutePolicy,
+    validation_tool: Option<crate::hub::HubToolName>,
+}
+
+fn rhai_validation_schema(schema: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fn without_annotations(
+        mut schema: serde_json::Map<String, serde_json::Value>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        schema.remove("title");
+        schema.remove("description");
+        if let Some(script) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|properties| properties.get_mut("script"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            script.remove("title");
+            script.remove("description");
+        }
+        schema
+    }
+    let mut expected =
+        (*rmcp::handler::server::tool::schema_for_type::<crate::rhai::ScriptSource>()).clone();
+    super::publish_input_schema(&mut expected);
+    without_annotations(schema.clone()) == without_annotations(expected)
+}
+
 struct ToolRoute<D> {
     descriptor: Tool,
     policy: RoutePolicy,
     invoke: ToolHandler<D>,
     task: bool,
-    resource_meta: BTreeMap<String, (veoveo_types::ResourceUri, RoutePolicy)>,
+    request_type: Option<TypeId>,
+    resource_meta: BTreeMap<String, ResourceMetaLink>,
 }
 struct PromptRoute<D> {
     descriptor: Prompt,
@@ -332,6 +363,7 @@ struct ResourceRoute<D: DomainServer> {
     template: Option<McpResourceTemplate>,
     policy: RoutePolicy,
     invoke: ReadHandler<D>,
+    singleton_type: Option<TypeId>,
     knowledge: Option<MarkedTemplate>,
 }
 
@@ -380,6 +412,13 @@ impl<D: DomainServer> Routes<D> {
     /// Whether the routes register a knowledge search.
     pub(crate) fn has_knowledge(&self) -> bool {
         self.inner.knowledge
+    }
+    /// Whether the routes register a Rhai script, context and validator.
+    pub(crate) fn has_rhai(&self) -> bool {
+        self.inner
+            .tools
+            .values()
+            .any(|route| route.resource_meta.contains_key(crate::rhai::EXTENSION_ID))
     }
     /// The templates the routes mark as knowledge collections.
     pub(crate) fn marked_templates(&self) -> impl Iterator<Item = &MarkedTemplate> {
@@ -803,6 +842,111 @@ impl<D: DomainServer> RoutesBuilder<D> {
             crate::tool_resource_links::valid_extension_key(extension),
             "invalid tool metadata extension key"
         );
+        assert!(
+            !extension.eq_ignore_ascii_case(crate::rhai::EXTENSION_ID),
+            "the Rhai extension requires typed Rhai registration"
+        );
+        let (uri, resource) = self.resource_meta_target(&read);
+        let policy = resource.policy.clone();
+        let route = self
+            .tools
+            .get_mut(T::TOOL)
+            .expect("tool metadata links require a declared tool");
+        assert!(
+            route
+                .resource_meta
+                .insert(
+                    extension.to_owned(),
+                    ResourceMetaLink {
+                        uri,
+                        policy,
+                        validation_tool: None,
+                    },
+                )
+                .is_none(),
+            "a tool links one resource per metadata extension"
+        );
+        self
+    }
+
+    /// Bind a script tool to its fixed Rhai context and synchronous validator.
+    /// Register all three ordinary typed routes before calling this method.
+    /// Discovery exposes the link only when the caller is admitted to all three.
+    pub fn rhai<T, R, V>(mut self, read: R) -> Self
+    where
+        T: ToolCall<Provider = <D::Contract as McpServerContract>::Provider>,
+        R: ResourceRead<
+                Provider = <D::Contract as McpServerContract>::Provider,
+                Content = crate::rhai::RhaiContext,
+            >,
+        V: ToolCall<
+                Provider = <D::Contract as McpServerContract>::Provider,
+                Output = crate::rhai::ScriptValidation,
+            >,
+    {
+        let (uri, context) = self.resource_meta_target(&read);
+        assert_eq!(
+            context.singleton_type,
+            Some(TypeId::of::<R>()),
+            "the Rhai context must match the registered singleton contract"
+        );
+        let policy = context.policy.clone();
+        assert_ne!(
+            T::TOOL,
+            V::TOOL,
+            "the Rhai validator must be a distinct tool"
+        );
+        let validator = self
+            .tools
+            .get(V::TOOL)
+            .expect("the Rhai validator must be registered");
+        assert_eq!(
+            validator.request_type,
+            Some(TypeId::of::<V>()),
+            "the Rhai validator must match the registered tool contract"
+        );
+        assert!(
+            !validator.task
+                && !matches!(&validator.policy, RoutePolicy::Permission(permission)
+                    if permission.access != crate::registration::Access::Read),
+            "the Rhai validator must be a synchronous read tool"
+        );
+        assert!(
+            rhai_validation_schema(&validator.descriptor.input_schema),
+            "the Rhai validator requires one script string argument"
+        );
+        let validation_tool =
+            crate::hub::HubToolName::parse(V::TOOL).expect("valid Rhai validator tool name");
+        let route = self
+            .tools
+            .get_mut(T::TOOL)
+            .expect("the Rhai script tool must be registered");
+        assert_eq!(
+            route.request_type,
+            Some(TypeId::of::<T>()),
+            "the Rhai script tool must match the registered tool contract"
+        );
+        assert!(
+            route
+                .resource_meta
+                .insert(
+                    crate::rhai::EXTENSION_ID.to_owned(),
+                    ResourceMetaLink {
+                        uri,
+                        policy,
+                        validation_tool: Some(validation_tool),
+                    },
+                )
+                .is_none(),
+            "a tool links one Rhai context"
+        );
+        self
+    }
+
+    fn resource_meta_target<R: ResourceRead>(
+        &self,
+        read: &R,
+    ) -> (veoveo_types::ResourceUri, &ResourceRoute<D>) {
         let uri = read.uri().expect("typed metadata resource address");
         assert_eq!(
             uri.components()
@@ -811,7 +955,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             D::Contract::scheme().as_str(),
             "tool metadata links stay in the provider's scheme"
         );
-        let policy = self
+        let resource = self
             .resources
             .iter()
             .find(|route| {
@@ -820,21 +964,8 @@ impl<D: DomainServer> RoutesBuilder<D> {
                     .as_ref()
                     .is_some_and(|resource| resource.address() == &uri)
             })
-            .expect("tool metadata links require a declared fixed resource")
-            .policy
-            .clone();
-        let route = self
-            .tools
-            .get_mut(T::TOOL)
-            .expect("tool metadata links require a declared tool");
-        assert!(
-            route
-                .resource_meta
-                .insert(extension.to_owned(), (uri, policy))
-                .is_none(),
-            "a tool links one resource per metadata extension"
-        );
-        self
+            .expect("tool metadata links require a declared fixed resource");
+        (uri, resource)
     }
 
     /// A tool's descriptor with its current description.
@@ -929,6 +1060,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             template: None,
             policy,
             invoke,
+            singleton_type: None,
             knowledge: None,
         });
         self
@@ -1099,6 +1231,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task,
+                        request_type: Some(TypeId::of::<R>()),
                         resource_meta: BTreeMap::new(),
                     }
                 )
@@ -1154,6 +1287,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task: false,
+                        request_type: None,
                         resource_meta: BTreeMap::new(),
                     }
                 )
@@ -1206,6 +1340,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task: false,
+                        request_type: None,
                         resource_meta: BTreeMap::new(),
                     }
                 )
@@ -1267,6 +1402,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             template: None,
             policy,
             invoke,
+            singleton_type: Some(TypeId::of::<R>()),
             knowledge: None,
         });
         self
@@ -1336,6 +1472,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             template: Some(template),
             policy,
             invoke,
+            singleton_type: None,
             knowledge: None,
         });
         self
@@ -1393,6 +1530,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             template: Some(template),
             policy,
             invoke,
+            singleton_type: None,
             knowledge,
         });
         self
@@ -1419,17 +1557,32 @@ impl<D: DomainServer> RoutesBuilder<D> {
             .map(|route| {
                 let mut tool = self.current(&route.descriptor);
                 let mut extensions = Vec::new();
-                for (extension, (uri, policy)) in &route.resource_meta {
-                    if policy.check(context).is_ok() {
-                        tool.meta.get_or_insert_with(MetaObject::new).insert(
-                            extension.clone(),
-                            serde_json::to_value(ToolResourceLink {
-                                resource_uri: uri.clone(),
-                            })
-                            .expect("typed resource link serializes"),
-                        );
-                        extensions.push(extension.clone());
+                for (extension, link) in &route.resource_meta {
+                    if link.policy.check(context).is_err() {
+                        continue;
                     }
+                    let value = if let Some(validator) = &link.validation_tool {
+                        let validator_route = self
+                            .tools
+                            .get(validator.as_str())
+                            .expect("registered Rhai validator");
+                        if validator_route.policy.check(context).is_err() {
+                            continue;
+                        }
+                        serde_json::to_value(crate::rhai::RhaiToolLink {
+                            resource_uri: link.uri.clone(),
+                            validation_tool: validator.clone(),
+                        })
+                    } else {
+                        serde_json::to_value(ToolResourceLink {
+                            resource_uri: link.uri.clone(),
+                        })
+                    }
+                    .expect("typed resource link serializes");
+                    tool.meta
+                        .get_or_insert_with(MetaObject::new)
+                        .insert(extension.clone(), value);
+                    extensions.push(extension.clone());
                 }
                 if !extensions.is_empty() {
                     tool.meta.get_or_insert_with(MetaObject::new).insert(

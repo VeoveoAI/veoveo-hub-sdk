@@ -154,6 +154,10 @@ name = "knowledge"
 required-features = ["testing"]
 
 [[test]]
+name = "rhai"
+required-features = ["testing"]
+
+[[test]]
 name = "pg_knowledge"
 required-features = ["testing"]
 

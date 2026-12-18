@@ -3,7 +3,7 @@
 //! The `contract` feature holds the declarations and wire types a server and its
 //! consumers share: the forwarded identity, registration and authorization declarations,
 //! the Hub's client-visible metadata, the embedded document contract, the MCP audit
-//! vocabulary and the knowledge contract. The `client` feature sends typed calls to
+//! vocabulary and the knowledge and Rhai contracts. The `client` feature sends typed calls to
 //! servers through a Hub profile. The default `server` feature adds hosting over rmcp, the
 //! Streamable HTTP transport profile, forwarded-token verification, the registration
 //! client, MCP Apps, the MCP Tasks adapter over core's durable Task runtime and calls to
@@ -25,6 +25,7 @@ pub mod identity;
 pub mod jsonrpc_codes;
 pub mod knowledge;
 pub mod registration;
+pub mod rhai;
 pub mod skills;
 #[cfg(feature = "tls")]
 pub mod tls;

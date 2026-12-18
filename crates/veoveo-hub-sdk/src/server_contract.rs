@@ -215,6 +215,15 @@ impl<C: McpServerContract> McpServerSetup<C> {
         } else {
             extensions.remove(crate::knowledge::EXTENSION_ID);
         }
+        // A Rhai host advertises the extension only through typed route links.
+        if C::Server::routes().has_rhai() {
+            extensions.insert(
+                crate::rhai::EXTENSION_ID.to_owned(),
+                rmcp::model::JsonObject::new(),
+            );
+        } else {
+            extensions.remove(crate::rhai::EXTENSION_ID);
+        }
         // The skills extension is declared exactly when the server embeds a skill, without
         // `resources/directory/read`: every manifest is complete.
         if skills.is_empty() && C::Server::routes().scoped_skills().is_none() {

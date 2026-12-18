@@ -543,6 +543,8 @@ supplies three things:
    `ai.veoveo/tool-resource-links` marker names the emitted extension keys so
    the Hub can project their URIs for a linked runner. Other metadata, App
    links, invocation policy and registration remain owned by their routes.
+   The Rhai extension reserves its key for typed registration as described
+   in [Rhai](#rhai).
 3. **Optional task support.** A server with durable tasks wraps its
    `DurableTaskService` in `veoveo_hub_sdk::durable_tasks::DurableTasks::tasks_only`. A server
    that also publishes resource changes implements `ResourceSubscriptions` and uses
@@ -1116,6 +1118,54 @@ reruns the authorized enumeration. Exact skill and file reads reload using curre
 authority. The loader receives the admitted skill name, and the SDK serves only
 the requested package, name and file from that skill. Scope and content decisions are
 independent. A file's digest identifies the bytes without granting access.
+
+## Rhai
+
+The `ai.veoveo/rhai` MCP extension describes the embedded scripting capability
+of a tool. The SDK defines the wire types and registration. The provider owns
+its actual engine, types, functions, phases, effects, limits and admission.
+Validation compiles and checks entry points without executing effects.
+
+- **Context.** A fixed JSON resource uses `RhaiContext`. It names the convention,
+  host context, entry points, module import policy, source byte limit, phase
+  effects and the engine's generated binding metadata. Every entry point names
+  its parameters and result and includes a required `optional` boolean. The
+  module import policy is `disabled`. Further import policies require a
+  defined contract and implementation. The host supplies these descriptions.
+- **Validation.** A synchronous validator tool takes a JSON object with one
+  required string member `script` and returns
+  `ScriptValidation` with `valid` and typed diagnostics. A diagnostic names its
+  compile or entry-point phase, message and optional line and column. A valid
+  script still needs the native host's execution admission.
+- **Registration.** After registering the typed script tool, a fixed resource
+  of content `RhaiContext` and the validator tool of output `ScriptValidation`,
+  use `RoutesBuilder::rhai::<Script, _, Validator>(ReadContext)`. All three
+  belong to the same provider and match the registered contract types.
+  The validator is a distinct non-Task route with a read or authenticated policy
+  and the shared `ScriptSource` input schema, ignoring descriptive annotations.
+  The context resource belongs to the provider's scheme. Missing, incompatible
+  or repeated links fail setup. The generic metadata helper refuses the reserved
+  Rhai key.
+- **Discovery.** Setup declares the extension in `server/discover` with an
+  empty settings object exactly when the routes register at least one script
+  link. Setup derives this declaration independently of the server's supplied
+  configuration. A tool descriptor in `tools/list` carries
+  `_meta["ai.veoveo/rhai"]` of type `RhaiToolLink`, with the fixed
+  `resourceUri` and the validator's local `validationTool` name. It is emitted
+  only when the caller can discover the script tool, read the context resource
+  and discover the validator. The existing resource-link projection marker
+  identifies this metadata key. A Hub projects both the resource URI and the
+  validator name through the selected provider, including linked runners, and
+  checks both targets. The context contains no routing-dependent tool name.
+  Direct reads and validation calls enforce their own policies.
+- **Types.** All Rhai wire types and their derived JSON Schemas are available
+  with the `contract` feature without a Rhai runtime or server dependencies.
+  Use ordinary MCP tools and resource reads. Clients that do not interpret
+  the metadata can still call an ordinary tool with the required permissions.
+- **Conformance.** `testing::rhai(hub, script_tool, valid_source, invalid_source)`
+  follows the discovered context and validator through ordinary paged MCP
+  discovery, checks the shared schemas and exercises both validation outcomes
+  against each provider's fixture.
 
 ## Knowledge
 

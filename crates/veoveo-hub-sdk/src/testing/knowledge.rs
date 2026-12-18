@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use veoveo_types::{ResourceTemplateUri, ResourceUri};
 
+use super::list;
 use crate::{
     hosting::testing::TestHub,
     knowledge::{
@@ -143,28 +144,6 @@ async fn marked_templates(hub: &TestHub) -> Vec<(KnowledgeCollection, ResourceTe
         marked.push((marker.collection, uri));
     }
     marked
-}
-
-/// Every item of a paged list method.
-async fn list(hub: &TestHub, method: &str, key: &str) -> Vec<Value> {
-    let mut items = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..64 {
-        let params = match &cursor {
-            Some(cursor) => json!({"cursor": cursor}),
-            None => json!({}),
-        };
-        let page = hub.rpc(method, params).await;
-        let entries = page["result"][key]
-            .as_array()
-            .unwrap_or_else(|| panic!("{method} answers: {page}"));
-        items.extend(entries.iter().cloned());
-        match page["result"]["nextCursor"].as_str() {
-            Some(next) => cursor = Some(next.to_owned()),
-            None => return items,
-        }
-    }
-    panic!("{method} ends within 64 pages")
 }
 
 /// Calls the search with `query`, checks its answer and reads each hit back.

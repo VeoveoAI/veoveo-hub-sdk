@@ -15,10 +15,10 @@ use rmcp::{
     ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
-        DetailedTask, ErrorData, GetTaskParams, GetTaskResult, MetaObject, ServerCapabilities,
-        ServerConfig, Task, TaskPayload, TaskStatus,
+        CreateTaskResult, DetailedTask, ErrorData, GetTaskParams, GetTaskResult, MetaObject,
+        ServerCapabilities, ServerConfig, SubscriptionFilter, Task, TaskPayload, TaskStatus,
     },
-    service::{RequestContext, RoleServer},
+    service::{RequestContext, RoleServer, SubscriptionContext},
     transport::streamable_http_server::StreamableHttpService,
 };
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ const OWN_TASK: &str = "own-task";
 #[derive(Clone, Default)]
 struct OneTask {
     cancellations: Arc<AtomicUsize>,
+    slow_calls: Arc<AtomicUsize>,
 }
 
 impl OneTask {
@@ -61,9 +62,13 @@ impl ServerHandler for OneTask {
     }
     async fn call_tool(
         &self,
-        _: CallToolRequestParams,
+        request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == "probe__slow" {
+            self.slow_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(CreateTaskResult::new(self.status().task).into());
+        }
         let mut result = CallToolResult::success(vec![ContentBlock::text("written")]);
         let mut meta = MetaObject::default();
         meta.0.insert(
@@ -73,6 +78,23 @@ impl ServerHandler for OneTask {
         result.meta = Some(meta);
         Ok(CallToolResponse::Complete(result))
     }
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(requested.clone())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        context
+            .sink()
+            .notify_task_status(self.status())
+            .await
+            .unwrap();
+        context.cancelled().await;
+        Ok(())
+    }
+
     async fn get_task(
         &self,
         request: GetTaskParams,
@@ -177,10 +199,34 @@ async fn a_computer_follows_the_task_a_write_names_and_an_unknown_one_is_refused
     for command in ["get", "cancel"] {
         let (ok, refused) = cli(&origin, &["--json", "tasks", command, "unknown"]).await;
         assert!(!ok, "{refused}");
-        assert_eq!(
-            refused,
-            json!({"refused": {"code": -32602, "message": "no such Task"}})
-        );
+        assert_eq!(refused["refused"]["code"], -32602);
+        assert_eq!(refused["error"]["code"], "task_refused");
+        assert_eq!(refused["error"]["retryable"], false);
+        assert_eq!(refused["taskId"], "unknown");
     }
     assert_eq!(server.cancellations.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn timeout_retains_an_acknowledged_task_without_repeating_or_cancelling_the_call() {
+    veoveo_hub_sdk::tls::install().unwrap();
+    let server = OneTask::default();
+    let origin = hub(server.clone()).await;
+    let started = std::time::Instant::now();
+    let (ok, result) = cli(
+        &origin,
+        &["--json", "--timeout", "3", "call", "probe__slow"],
+    )
+    .await;
+    assert!(!ok, "{result}");
+    assert_eq!(result["error"]["code"], "timeout");
+    assert_eq!(result["error"]["outcome"], "unknown");
+    assert_eq!(result["error"]["retryable"], false);
+    assert_eq!(result["taskIds"], json!([OWN_TASK]));
+    assert_eq!(server.slow_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.cancellations.load(Ordering::SeqCst), 0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    let (ok, current) = cli(&origin, &["--json", "tasks", "get", OWN_TASK]).await;
+    assert!(ok);
+    assert_eq!(current["status"], "working");
 }

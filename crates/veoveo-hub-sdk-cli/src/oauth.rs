@@ -194,11 +194,15 @@ impl fmt::Display for TokenFailure {
 }
 
 /// An OAuth error as its RFC 6749 §5.2 code and description.
-pub(crate) fn refusal_text(refusal: &TokenErrorResponse) -> String {
-    let code = serde_json::to_value(refusal.error)
+pub(crate) fn refusal_code(refusal: &TokenErrorResponse) -> String {
+    serde_json::to_value(refusal.error)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{:?}", refusal.error));
+        .unwrap_or_else(|| format!("{:?}", refusal.error))
+}
+
+pub(crate) fn refusal_text(refusal: &TokenErrorResponse) -> String {
+    let code = refusal_code(refusal);
     match refusal.error_description.as_deref() {
         Some(description) => format!("{code} ({})", printable(description)),
         None => code,

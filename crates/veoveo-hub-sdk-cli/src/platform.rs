@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use veoveo_hub_sdk::{client::HubClient, hub::HubToolName};
 
-use crate::{CommandExit, HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, lore_client, print_json};
+use crate::{CommandExit, HubArgs, SIGN_IN_CHECK_TIMEOUT, automation, lore_client, print_json};
 
 #[derive(Subcommand)]
 pub enum ComputerCommand {
@@ -113,15 +113,8 @@ pub async fn doctor(hub: &mut HubArgs) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     }).await.context("timed out checking the Hub's MCP capabilities").and_then(|check| check);
     if let Err(error) = &check {
-        let code = if error.is::<SignInRequired>()
-            || error.is::<veoveo_hub_sdk_cli::grant::SignInUnavailable>()
-        {
-            "sign_in_required"
-        } else {
-            "command_failed"
-        };
         result["status"] = json!(1);
-        result["error"] = json!({"code": code, "message": error.to_string()});
+        result["error"] = automation::error_value(error, true);
     }
     if hub.json {
         print_json(&result)?;
@@ -644,13 +637,11 @@ async fn tool(client: &HubClient, name: &str, arguments: Value) -> Result<Value>
     }
     let result = client
         .call_tool(HubToolName::parse(name)?, arguments)
+        .on_task(automation::record_task)
         .timeout(Duration::from_secs(90))
         .await?;
     if result.is_error == Some(true) || result.structured_content.is_none() {
-        bail!(
-            "{name} did not return a result: {}",
-            veoveo_hub_sdk_cli::agent::result_value(&result)
-        );
+        bail!("{name} did not return a successful structured result");
     }
     result
         .structured_content

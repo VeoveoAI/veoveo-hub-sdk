@@ -3,9 +3,10 @@ use std::{
     env,
     fs::{self, OpenOptions},
     future::Future,
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _, Seek as _, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -33,11 +34,16 @@ use url::Url;
 use veoveo_hub_sdk::{HubProfileId, client::HubClient};
 use veoveo_hub_sdk_cli::hub::HubAccess;
 
-use crate::{CommandExit, HubArgs, SIGN_IN_CHECK_TIMEOUT, check_http_origin, lore_client};
+use crate::{
+    CommandExit, HubArgs, SIGN_IN_CHECK_TIMEOUT,
+    automation::{Budget, DeadlineExceeded, WORKER_BUDGET_ENV},
+    check_http_origin, lore_client, print_json,
+};
 
 const ROUTE: &str = "/lore/transport";
 const PROTOCOL: &str = "lore-grpc";
 const WORKER_ENV: &str = "_VEOVEO_NATIVE_WORKER";
+const DIRECT_WORKER_ENV: &str = "_VEOVEO_NATIVE_DIRECT_WORKER";
 const ORIGIN_FILE: &str = "veoveo-hub-origin";
 const FRAME_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 16;
@@ -51,6 +57,9 @@ pub async fn phase<T>(
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let started = Instant::now();
+    let deadline = Budget::current()
+        .deadline()
+        .map_or(deadline, |limit| limit.min(deadline));
     let result = timeout_at(deadline, work).await;
     let outcome = match &result {
         Ok(Ok(_)) => "ok",
@@ -329,7 +338,7 @@ impl Tunnel {
     }
 }
 
-pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
+pub async fn run(access: HubAccess, expected: &[Url], json: bool) -> Result<()> {
     let tunnel = phase(
         Instant::now() + SIGN_IN_CHECK_TIMEOUT,
         "Hub Lore transport discovery",
@@ -349,10 +358,9 @@ pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
         .context("the private native Lore socket is already claimed")?
         .listen(0o600)?
         .into_async()?;
-    let program = env::current_exe().context("find the Veoveo executable")?;
     let child_started = Instant::now();
-    let mut child = tokio::process::Command::new(program)
-        .args(env::args_os().skip(1))
+    let (mut command, output) = worker_command(json)?;
+    let mut child = command
         .env(WORKER_ENV, serde_json::to_string(&tunnel.worker)?)
         .env(lore_transport::uds::SOCKET_ENV, listener.path())
         .env("LORE_USE_SERVICE", "0")
@@ -372,6 +380,11 @@ pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
                 let _ = child.kill().await;
                 forwards.shutdown().await;
                 return Err(CommandExit(130).into());
+            }
+            () = worker_deadline() => {
+                let _ = child.kill().await;
+                forwards.shutdown().await;
+                return Err(DeadlineExceeded.into());
             }
             accepted = listener.accept(), if forwards.len() < MAX_CONNECTIONS => {
                 let local = accepted.context("accept the private native Lore connection")?;
@@ -396,6 +409,71 @@ pub async fn run(access: HubAccess, expected: &[Url]) -> Result<()> {
         }
     };
     forwards.shutdown().await;
+    worker_result(status, output)
+}
+
+/// For a bounded direct native command, supervise the same executable once. This
+/// covers a blocking native call without assuming that dropping a Rust future
+/// cancels an in-flight native write.
+pub fn needs_direct_worker() -> Result<bool> {
+    Ok(Budget::current().deadline().is_some()
+        && env::var_os(DIRECT_WORKER_ENV).is_none()
+        && Worker::read()?.is_none())
+}
+
+pub async fn run_direct(json: bool) -> Result<()> {
+    let (mut command, output) = worker_command(json)?;
+    let mut child = command
+        .env(DIRECT_WORKER_ENV, "1")
+        .spawn()
+        .context("start Veoveo's bounded native Lore worker")?;
+    let status = tokio::select! {
+        biased;
+        status = child.wait() => status.context("wait for Veoveo's native Lore worker")?,
+        () = interrupted() => {
+            let _ = child.kill().await;
+            return Err(CommandExit(130).into());
+        }
+        () = worker_deadline() => {
+            let _ = child.kill().await;
+            return Err(DeadlineExceeded.into());
+        }
+    };
+    worker_result(status, output)
+}
+
+fn worker_command(json: bool) -> Result<(tokio::process::Command, Option<fs::File>)> {
+    let mut command = tokio::process::Command::new(env::current_exe()?);
+    command.args(env::args_os().skip(1)).kill_on_drop(true);
+    if let Some(deadline) = Budget::current().child_deadline() {
+        // Allow the worker's asynchronous wait to flush an acknowledged result
+        // before the supervisor's hard deadline, including process startup time.
+        command.env(WORKER_BUDGET_ENV, deadline);
+    }
+    let output = if json {
+        let file = tempfile::tempfile().context("capture native Lore's JSON result")?;
+        command.stdout(Stdio::from(file.try_clone()?));
+        Some(file)
+    } else {
+        None
+    };
+    Ok((command, output))
+}
+
+async fn worker_deadline() {
+    match Budget::current().deadline() {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn worker_result(status: ExitStatus, output: Option<fs::File>) -> Result<()> {
+    if let Some(mut output) = output {
+        output.rewind()?;
+        let value: serde_json::Value = serde_json::from_reader(io::BufReader::new(output))
+            .context("the native Lore worker ended without a complete JSON result; inspect the operation state before retrying")?;
+        print_json(&value)?;
+    }
     if !status.success() {
         let exit = status
             .code()

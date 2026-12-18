@@ -6,12 +6,14 @@ use std::{
     process::{Command, ExitStatus, Stdio},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::AsyncReadExt as _;
 use veoveo_installation_contract::ComponentLock;
 
-use crate::{CommandExit, print_json};
+use crate::{CommandExit, automation::Budget, print_json};
 
 #[derive(Args)]
 pub struct InstallationArgs {
@@ -32,6 +34,14 @@ pub struct InstallationArgs {
 enum Action {
     /// Show the pins in this checkout's public component lock.
     Versions,
+    /// Check operator connectivity and authenticated access.
+    Doctor,
+    /// Check operator access, node pressure and capacity for a planned build.
+    Preflight {
+        /// Estimated additional peak bytes the work will require.
+        #[arg(long, default_value_t = 0)]
+        peak_bytes: u64,
+    },
     /// Read live installation state and compare it with the desired inputs.
     #[command(visible_aliases = ["status", "drift", "verify"])]
     Plan {
@@ -59,6 +69,8 @@ impl Action {
     fn name(&self) -> &'static str {
         match self {
             Self::Versions => "versions",
+            Self::Doctor => "doctor",
+            Self::Preflight { .. } => "preflight",
             Self::Plan { .. } => "plan",
             Self::Apply { .. } => "apply",
             Self::Recover { .. } => "recover",
@@ -68,6 +80,13 @@ impl Action {
 
     fn installer_arguments(&self) -> Vec<OsString> {
         let (verb, steps) = match self {
+            Self::Doctor => return vec!["doctor".into()],
+            Self::Preflight { peak_bytes } => {
+                return vec![
+                    "preflight".into(),
+                    format!("--peak-bytes={peak_bytes}").into(),
+                ];
+            }
             Self::Plan { steps } => ("plan", steps),
             Self::Apply { steps } | Self::Recover { steps } => ("apply", steps),
             Self::IdentityCheck => {
@@ -82,6 +101,17 @@ impl Action {
 }
 
 impl InstallationArgs {
+    pub fn read_only(&self) -> bool {
+        !matches!(self.action, Action::Apply { .. } | Action::Recover { .. })
+    }
+
+    fn typed_report(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Doctor | Action::Preflight { .. } | Action::Plan { .. }
+        )
+    }
+
     fn command(&self, json: bool) -> Command {
         let executable = self
             .installer
@@ -92,11 +122,20 @@ impl InstallationArgs {
         if let Some(private) = &self.private {
             command.arg("--private").arg(private);
         }
+        if json && self.typed_report() {
+            command.arg("--json");
+        }
         command
             .args(self.action.installer_arguments())
             .stdin(Stdio::null());
         if json {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
+            command
+                .stdout(if self.typed_report() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stderr(Stdio::null());
         }
         command
     }
@@ -111,14 +150,382 @@ pub async fn run(args: InstallationArgs, json: bool) -> Result<()> {
     )?;
     let action = args.action.name();
     let mut command = tokio::process::Command::from(args.command(json));
-    let result = command.kill_on_drop(true).status().await;
-    let status = match result {
+    let mut child = match command.kill_on_drop(true).spawn() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             bail!("veoveo-installer was not found; install it or set --installer to its executable")
         }
         result => result.context("run the configured veoveo-installer")?,
     };
+    let result = Budget::current()
+        .run(async {
+            let mut bytes = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                stdout
+                    .take(MAX_REPORT_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                ensure!(
+                    bytes.len() as u64 <= MAX_REPORT_BYTES,
+                    "the installer exceeded the diagnostic JSON response limit"
+                );
+            }
+            Ok((child.wait().await?, bytes))
+        })
+        .await;
+    let (status, bytes) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+    };
+    if json && args.typed_report() {
+        return typed_report(action, status, &bytes);
+    }
     report(action, status, json)
+}
+
+const MAX_REPORT_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CheckName {
+    Initialization,
+    Comparison,
+    LocalTools,
+    Kubernetes,
+    #[serde(rename = "openshell")]
+    OpenShell,
+    Hub,
+    Nodes,
+    NodeFilesystem,
+    ImageFilesystem,
+    Registry,
+    Buildkit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CheckCode {
+    Ok,
+    Skipped,
+    Missing,
+    Unreachable,
+    Unauthenticated,
+    Refused,
+    Unreadable,
+    Unhealthy,
+    InsufficientCapacity,
+    InvalidConfiguration,
+    Timeout,
+    Failed,
+    Matches,
+    Differences,
+    DifferencesAndUnreadable,
+    NotReady,
+    DiskPressure,
+    MemoryPressure,
+    PidPressure,
+    MissingHelm,
+    MissingKubectl,
+}
+
+impl CheckCode {
+    fn next_action(self) -> &'static str {
+        match self {
+            Self::MissingHelm | Self::MissingKubectl | Self::Missing => {
+                "Install the required operator tool or check the declared dependency."
+            }
+            Self::Unauthenticated => {
+                "Verify the operator's existing sign-in and credential configuration."
+            }
+            Self::Refused => "Check the operator's authorization with the resource owner.",
+            Self::Unreachable | Self::Timeout => {
+                "Check connectivity to the declared service and retry the read."
+            }
+            Self::InsufficientCapacity | Self::DiskPressure => {
+                "Provide more available filesystem capacity before starting work."
+            }
+            Self::NotReady | Self::MemoryPressure | Self::PidPressure | Self::Unhealthy => {
+                "Inspect the affected node or workload and restore readiness."
+            }
+            Self::Unreadable | Self::InvalidConfiguration => {
+                "Check the declaration, operator access and required measurements."
+            }
+            Self::Differences | Self::DifferencesAndUnreadable => {
+                "Review the human-readable installation plan before making changes."
+            }
+            _ => "Inspect the installer diagnostic in human-readable mode.",
+        }
+    }
+
+    fn retryable(self) -> bool {
+        matches!(self, Self::Timeout | Self::Unreachable)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Route {
+    Configured,
+    KubernetesPortforward,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Counts {
+    matching: u64,
+    differences: u64,
+    unreadable: u64,
+}
+
+impl Counts {
+    fn status(self) -> u8 {
+        match (self.differences != 0, self.unreadable != 0) {
+            (false, false) => 0,
+            (true, false) => 2,
+            (false, true) => 3,
+            (true, true) => 4,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Check {
+    name: CheckName,
+    code: CheckCode,
+    elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<Route>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counts: Option<Counts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eviction_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_reclaim_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_count: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Ready,
+    Failed,
+    Matches,
+    Differences,
+    Unreadable,
+    DifferencesAndUnreadable,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InstallerReport {
+    action: String,
+    status: u8,
+    outcome: Outcome,
+    checks: Vec<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counts: Option<Counts>,
+}
+
+fn typed_report(action: &str, status: ExitStatus, bytes: &[u8]) -> Result<()> {
+    let report: InstallerReport = serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("the installer returned no valid diagnostic JSON; use an installer with the current diagnostic contract"))?;
+    ensure!(
+        report.action == action
+            && status.code() == Some(i32::from(report.status))
+            && !report.checks.is_empty(),
+        "the installer diagnostic did not match its requested action and exit status"
+    );
+    validate_report(action, &report)?;
+    let mut result = serde_json::to_value(&report)?;
+    result["installerExit"] = json!(report.status);
+    for (check, value) in report.checks.iter().zip(
+        result["checks"]
+            .as_array_mut()
+            .expect("typed checks are an array"),
+    ) {
+        let passed = matches!(
+            check.code,
+            CheckCode::Ok | CheckCode::Skipped | CheckCode::Matches
+        );
+        if !passed {
+            value["nextAction"] = json!(check.code.next_action());
+            value["retryable"] = json!(check.code.retryable());
+        }
+    }
+    if report.status != 0 {
+        let (code, message) = match report.outcome {
+            Outcome::Differences => (
+                "differences",
+                "The installer found differences between desired and live state.",
+            ),
+            Outcome::Unreadable => ("unreadable", "The installer could not compare some state."),
+            Outcome::DifferencesAndUnreadable => (
+                "differences_and_unreadable",
+                "The installer found differences and could not compare some state.",
+            ),
+            _ => ("installer_failed", "One or more installer checks failed."),
+        };
+        result["error"] = json!({"code": code, "message": message, "retryable": false, "nextAction": "Follow the check's next action and inspect the human-readable installer report before making changes."});
+    }
+    print_json(&result)?;
+    if report.status != 0 {
+        Err(CommandExit(report.status).into())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_report(action: &str, report: &InstallerReport) -> Result<()> {
+    let plan_outcome = match report.status {
+        0 => Outcome::Matches,
+        1 => Outcome::Failed,
+        2 => Outcome::Differences,
+        3 => Outcome::Unreadable,
+        4 => Outcome::DifferencesAndUnreadable,
+        _ => bail!("the installer diagnostic returned an unsupported exit status"),
+    };
+    if action == "plan" && report.status != 1 {
+        let counts = report
+            .counts
+            .context("the installer plan did not report comparison counts")?;
+        ensure!(
+            counts.status() == report.status && report.outcome == plan_outcome,
+            "the installer plan counts and outcome disagree"
+        );
+        let mut total = Counts::default();
+        let mut steps = std::collections::BTreeSet::new();
+        for check in &report.checks {
+            let step = check
+                .step
+                .context("an installer comparison lacks its step position")?;
+            let counts = check
+                .counts
+                .context("an installer comparison lacks counts")?;
+            let code = match counts.status() {
+                0 => CheckCode::Matches,
+                2 => CheckCode::Differences,
+                3 => CheckCode::Unreadable,
+                _ => CheckCode::DifferencesAndUnreadable,
+            };
+            ensure!(
+                check.name == CheckName::Comparison
+                    && check.code == code
+                    && step > 0
+                    && steps.insert(step),
+                "the installer plan contains an inconsistent comparison"
+            );
+            total.matching = total
+                .matching
+                .checked_add(counts.matching)
+                .context("installer matching count overflow")?;
+            total.differences = total
+                .differences
+                .checked_add(counts.differences)
+                .context("installer differences count overflow")?;
+            total.unreadable = total
+                .unreadable
+                .checked_add(counts.unreadable)
+                .context("installer unreadable count overflow")?;
+        }
+        ensure!(
+            total == counts,
+            "the installer plan's step counts disagree with its aggregate"
+        );
+    } else {
+        let failed = report
+            .checks
+            .iter()
+            .any(|check| !matches!(check.code, CheckCode::Ok | CheckCode::Skipped));
+        if report.status == 0 {
+            ensure!(
+                report
+                    .checks
+                    .iter()
+                    .any(|check| check.name == CheckName::Kubernetes && check.code == CheckCode::Ok)
+                    && report
+                        .checks
+                        .iter()
+                        .any(|check| check.name == CheckName::LocalTools
+                            && check.code == CheckCode::Ok),
+                "the installer did not verify required operator access"
+            );
+            if action == "preflight" {
+                for name in [
+                    CheckName::Nodes,
+                    CheckName::NodeFilesystem,
+                    CheckName::ImageFilesystem,
+                    CheckName::Registry,
+                    CheckName::Buildkit,
+                ] {
+                    ensure!(
+                        report
+                            .checks
+                            .iter()
+                            .any(|check| check.name == name && check.code == CheckCode::Ok),
+                        "the installer did not verify required deployment evidence"
+                    );
+                }
+            }
+        }
+        ensure!(
+            report.counts.is_none()
+                && report.status == u8::from(failed)
+                && report.outcome
+                    == if failed {
+                        Outcome::Failed
+                    } else {
+                        Outcome::Ready
+                    },
+            "the installer diagnostic outcome disagrees with its checks"
+        );
+        for check in &report.checks {
+            ensure!(
+                check.counts.is_none()
+                    && check.step.is_none()
+                    && check.name != CheckName::Comparison
+                    && !matches!(
+                        check.code,
+                        CheckCode::Matches
+                            | CheckCode::Differences
+                            | CheckCode::DifferencesAndUnreadable
+                    ),
+                "the installer returned a plan comparison in a diagnostic report"
+            );
+            ensure!(
+                check.node.is_none_or(|node| node > 0),
+                "the installer returned an invalid node position"
+            );
+            if action == "doctor" {
+                ensure!(
+                    matches!(
+                        check.name,
+                        CheckName::Initialization
+                            | CheckName::LocalTools
+                            | CheckName::Kubernetes
+                            | CheckName::OpenShell
+                            | CheckName::Hub
+                    ),
+                    "the installer returned an unsupported doctor check"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn versions(repository: &Path, json: bool) -> Result<()> {
@@ -142,26 +549,20 @@ fn versions(repository: &Path, json: bool) -> Result<()> {
 fn report(action: &str, status: ExitStatus, json: bool) -> Result<()> {
     let (exit, outcome) = match (action, status.code()) {
         ("plan", Some(0)) => (0, "matches"),
-        ("plan", Some(2)) => (2, "differences_or_unreadable"),
+        ("plan", Some(2)) => (2, "differences"),
+        ("plan", Some(3)) => (3, "unreadable"),
+        ("plan", Some(4)) => (4, "differences_and_unreadable"),
         (_, Some(0)) => (0, "completed"),
         _ => (1, "failed"),
     };
     if json {
-        let mut result = json!({
-            "status": exit, "action": action, "outcome": outcome, "installerExit": status.code()
-        });
-        if exit == 2 {
-            result["error"] = json!({"code": "differences_or_unreadable", "message": "The installer found differences or could not read some state. Run veoveo installation plan without --json to see the details."});
-        } else if exit != 0 {
-            result["error"] = json!({"code": "installer_failed", "message": "The installer did not complete this action. Run veoveo installation plan without --json to inspect the installation."});
+        let mut result = json!({"status": exit, "action": action, "outcome": outcome, "installerExit": status.code()});
+        if exit != 0 {
+            result["error"] = json!({"code": "installer_failed", "message": "The installer did not complete this action.", "retryable": false, "nextAction": "Inspect the installation plan before retrying an operator action."});
         }
         print_json(&result)?;
-    } else if exit == 2 {
-        eprintln!(
-            "The installation differs from its desired state, or some of it could not be read."
-        );
     } else if exit != 0 {
-        eprintln!("The installer could not complete {action}.");
+        eprintln!("The installer reported {outcome} for {action}.");
     }
     if exit != 0 {
         return Err(CommandExit(exit).into());

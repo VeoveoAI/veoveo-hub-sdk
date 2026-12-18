@@ -37,7 +37,7 @@ tests drive the same modules against a running installation.
 |---|---|
 | `context list`, `show`, `use`, `set`, `remove` | Inspect and edit named local connection defaults. |
 | `whoami` | Reports the verified caller from Console's own Factory inventory. |
-| `status`, `doctor` | Show the current caller and Factory routes, or inspect local connection settings and MCP discovery. |
+| `status`, `doctor [--all] [--repository <name-or-id>]` | Show the current caller and Factory routes, or inspect local connection settings and MCP discovery. `--all` also verifies native Lore identity, transport and applicable repository access. |
 | `capabilities [filter]` | Lists caller-visible MCP tool names and descriptions, optionally filtered by name or description. With `--schema`, an exact tool name selects its input schema. |
 | `completions <shell>` | Generates a completion script from the CLI's command tree. |
 | `login` | Signs the person in through their browser and stores the grant |
@@ -135,20 +135,31 @@ an interactive approval or prompt for input.
 ## Installation Operations
 
 `installation versions` reads the repository's public `component-lock.json` through
-the Core installation contract and reports the desired pins. `installation plan`
+the Core installation contract and reports the desired pins. `installation doctor`
+checks operator connectivity and authenticated access, and `installation preflight
+[--peak-bytes <bytes>]` also checks node readiness, registry, BuildKit, and capacity
+using the operator's estimate of peak additional build space. `installation plan`
 (`status`, `drift` or `verify`) delegates to the operator's `veoveo-installer plan`.
-The installer reports exit 0 for matching reads, 1 for failure and 2 for differences
-or unreadable state. `installation apply` explicitly calls `apply`. `installation
-recover` calls `apply` only for its required `--step` arguments to reconcile those steps.
+A plan exits 0 for matching state, 2 for differences, 3 for unreadable state, 4 for
+both, and 1 when it cannot start. A failed comparison alone does not establish drift.
+`installation apply` explicitly calls `apply`. `installation recover` calls `apply`
+only for its required `--step` arguments to reconcile those steps.
 `installation identity-check` delegates to `identity hub --check`.
 
 The operator supplies an installer with `--installer` or `VEOVEO_INSTALLER`, or the
 CLI finds `veoveo-installer` on PATH. Delegated commands require the operator's
 private directory through `--private` or `VEOVEO_INSTALLER_PRIVATE`. The CLI passes
 the repository, private directory, and any repeated `--step` values as process arguments.
-Offline `versions` reads only the public lock. The child receives no terminal input. Human output
-preserves installer evidence. JSON reports the action and outcome without forwarding
-the child's untrusted output. The CLI owns no installation credentials or apply logic.
+Offline `versions` reads only the public lock. The child receives no terminal input.
+Human output preserves installer evidence. For read-only plan, doctor and preflight,
+JSON mode requests the installer's bounded, typed `--json` result and validates its
+action, exit status and outcome before reporting it. The document has `action`,
+`status`, `outcome`, `checks` (fixed `name` and `code`, `elapsedMs`, optional step
+or node index, route and numeric measurements), and optional `counts` (matching,
+differences, unreadable). Step comparisons and aggregate counts must agree. A
+malformed or unknown result fails without forwarding raw child output. The CLI
+adds its own local next-action text and never processes installer credentials or
+applies a change itself. See the installer's owning design for the live checks.
 
 ## Lore and Factory commands
 
@@ -198,6 +209,44 @@ a native listing. A listing can confirm a sign-in even when the caller holds no 
 With no verified sign-in, a noninteractive command returns a nonzero status and a JSON
 error when requested. It starts no browser or device grant. `--reauthenticate` asks for
 a fresh human-approved native Lore device flow.
+
+### Diagnostics and automation
+
+`doctor` keeps the inexpensive connection and MCP discovery check. `doctor --all`
+reports connection selection, authenticated Hub discovery, capability availability,
+working-tree binding, native Lore sign-in and native repository visibility as separate
+checks with elapsed milliseconds, outcome and next action. The repository is the
+current remote-attached checkout when present, or an explicit `--repository` name
+or ID. An absent checkout, a local-only checkout, and an inapplicable repository
+check are reported as skipped. A failed prerequisite skips only dependent checks;
+other applicable checks still run. A failed check causes a nonzero exit. The native
+check uses the same approved route and credential reuse as `lore login` and an actual
+native repository listing. It always runs without interaction, never changes the
+working tree, starts an approval flow or tries an alternate recipient, and reports
+only diagnostic metadata rather than identities, credentials or repository contents.
+
+`--timeout <seconds>` (also `VEOVEO_CLI_TIMEOUT`) caps the invocation's work,
+including connection setup, discovery, and waiting. Existing narrower command
+limits remain in effect. Unattended remote work has a finite default limit when
+no explicit invocation limit is supplied. Native work runs in the existing worker
+boundary or a one-shot child of the same executable where a bounded native call
+cannot otherwise be interrupted. A worker deadline terminates and reaps that
+worker, without replaying any request. The deadline does not imply that a remote
+operation or a local write has rolled back. Timeout errors for writes and calls of
+unknown effect say that the outcome is unknown and require reconciliation before
+retry. Acknowledged Task identifiers and native push receipts are retained where
+available. The CLI does not manufacture a receipt from the intended revision.
+Factory waiting respects both its specific limit and the remaining invocation
+budget, and reports the successful push receipt even if waiting fails.
+
+Machine-readable failures produce one JSON document, with the existing status and
+error code, an actionable message/next action and retryability when applicable.
+Transport failures and refused requests use safe error categories in JSON; never
+include raw authorization responses, credential values or URLs carrying tokens.
+A successful native push reports `push` with the repository, branch name and last
+revision acknowledged by native Lore; the same object accompanies `push --wait`.
+A partial acknowledgement is reported separately on failure and cannot be treated
+as completion of the full push. Existing successful result shapes are preserved.
 
 ### Native transport through Hub
 

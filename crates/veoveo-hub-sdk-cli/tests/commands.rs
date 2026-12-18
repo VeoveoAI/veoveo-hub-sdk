@@ -215,18 +215,11 @@ fn missing_installer_has_an_actionable_error() {
 
 #[cfg(unix)]
 #[test]
-fn delegated_plan_preserves_the_ambiguous_exit_and_withholds_child_output_in_json() {
+fn delegated_plan_preserves_distinct_typed_outcomes_and_rejects_raw_output() {
     use std::os::unix::fs::PermissionsExt as _;
-
     let home = TempDir::new().unwrap();
     let executable = home.path().join("installer-fixture");
-    fs::write(
-        &executable,
-        "#!/bin/sh\nprintf 'fixture-sensitive-output' >&2\nexit 2\n",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let result = answer(
+    let run = || {
         cli(
             &home,
             &[
@@ -238,10 +231,89 @@ fn delegated_plan_preserves_the_ambiguous_exit_and_withholds_child_output_in_jso
                 "--installer",
                 executable.to_str().unwrap(),
             ],
-        ),
-        2,
-    );
-    assert_eq!(result["outcome"], "differences_or_unreadable");
-    assert_eq!(result["installerExit"], 2);
-    assert!(!result.to_string().contains("fixture-sensitive-output"));
+        )
+    };
+    for (exit, outcome, differences, unreadable) in [
+        (0, "matches", 0, 0),
+        (2, "differences", 1, 0),
+        (3, "unreadable", 0, 1),
+        (4, "differences_and_unreadable", 1, 1),
+    ] {
+        let counts = serde_json::json!({"matching": 1, "differences": differences, "unreadable": unreadable});
+        let report = serde_json::json!({"action": "plan", "status": exit, "outcome": outcome, "counts": counts, "checks": [{"name": "comparison", "code": outcome, "elapsedMs": 2, "step": 1, "counts": counts}]});
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf 'fixture-sensitive-output' >&2\nprintf '%s' '{}'\nexit {exit}\n",
+                report
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = answer(run(), exit);
+        assert_eq!(result["outcome"], outcome);
+        assert_eq!(result["installerExit"], exit);
+        assert!(!result.to_string().contains("fixture-sensitive-output"));
+    }
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf 'fixture-sensitive-output'\nexit 2\n",
+    )
+    .unwrap();
+    let malformed = answer(run(), 1);
+    assert_eq!(malformed["error"]["code"], "command_failed");
+    assert!(!malformed.to_string().contains("fixture-sensitive-output"));
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_rejects_an_incomplete_success_and_preserves_safe_failure_measurements() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TempDir::new().unwrap();
+    let executable = home.path().join("installer-fixture");
+    let run = || {
+        cli(
+            &home,
+            &[
+                "--json",
+                "installation",
+                "preflight",
+                "--peak-bytes",
+                "256",
+                "--private",
+                ".",
+                "--installer",
+                executable.to_str().unwrap(),
+            ],
+        )
+    };
+    let report = serde_json::json!({"action":"preflight", "status":0, "outcome":"ready", "checks":[{"name":"openshell", "code":"skipped", "elapsedMs":0}]});
+    fs::write(
+        &executable,
+        format!("#!/bin/sh\nprintf '%s' '{}'\n", report),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = answer(run(), 1);
+    assert_eq!(result["error"]["code"], "command_failed");
+    let report = serde_json::json!({"action":"preflight", "status":1, "outcome":"failed", "checks":[{"name":"node_filesystem", "code":"insufficient_capacity", "elapsedMs":3, "node":1, "availableBytes":1024, "requiredBytes":2048, "peakBytes":256}]});
+    fs::write(
+        &executable,
+        format!("#!/bin/sh\nprintf '%s' '{}'\nexit 1\n", report),
+    )
+    .unwrap();
+    let result = answer(run(), 1);
+    assert_eq!(result["checks"][0]["availableBytes"], 1024);
+    assert_eq!(result["checks"][0]["requiredBytes"], 2048);
+    assert_eq!(result["checks"][0]["retryable"], false);
+}
+
+#[test]
+fn timeout_argument_has_a_bounded_range_and_machine_readable_usage() {
+    let home = TempDir::new().unwrap();
+    for seconds in ["0", "18446744073709551615"] {
+        let result = answer(cli(&home, &["--json", "--timeout", seconds, "tools"]), 2);
+        assert_eq!(result["error"]["code"], "usage_error");
+        assert_eq!(result["error"]["retryable"], false);
+    }
 }

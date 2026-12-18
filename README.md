@@ -114,11 +114,22 @@ the sign-ins.
 
 ```sh
 veoveo --non-interactive --json login
-veoveo --non-interactive --json doctor
+veoveo --non-interactive --json --timeout 90 doctor --all
+veoveo --non-interactive --json doctor --all --repository demo
 veoveo --non-interactive --json lore login
 veoveo --json lore status
 veoveo --json factory list
 ```
+
+`doctor` checks the effective Hub connection and MCP discovery. `doctor --all`
+uses the same native Lore sign-in and transport as ordinary repository commands,
+checks the applicable remote repository, and reports failed or skipped checks with
+elapsed time and suggested actions. It never requests a new human approval.
+`--timeout <seconds>` (or `VEOVEO_CLI_TIMEOUT`) bounds an invocation; narrower
+command limits still apply. On a timed-out write, inspect its Task or repository
+state before retrying. A native push reports an acknowledged `push` receipt in
+JSON; a Factory wait failure retains that receipt. A partially acknowledged push
+reports `partialPush` on failure.
 
 Redirected input or output and `--json` default to noninteractive. An agent can
 also set `VEOVEO_CLI_NON_INTERACTIVE=true`. Missing sign-ins exit with a
@@ -139,6 +150,8 @@ installer to compare them with live state.
 
 ```sh
 veoveo installation versions --repository /path/to/installation
+veoveo installation doctor --repository /path/to/installation --private /path/to/private
+veoveo --json installation preflight --repository /path/to/installation --private /path/to/private --peak-bytes 53687091200
 veoveo installation plan --repository /path/to/installation --private /path/to/private
 veoveo installation verify --repository /path/to/installation --private /path/to/private --json
 ```
@@ -147,8 +160,9 @@ veoveo installation verify --repository /path/to/installation --private /path/to
 identity-check` delegate to `veoveo-installer`. Use `--installer` or
 `VEOVEO_INSTALLER` to select it. Delegated commands require `--private` or
 `VEOVEO_INSTALLER_PRIVATE`. Offline `installation versions` reads the public
-component lock directly. A plan exits 2 when there are differences or some state
-could not be read.
+component lock directly. A plan exits 0 when state matches, 2 for differences,
+3 for unreadable state, 4 when both occur, and 1 when planning fails. Review
+the diagnostic checks and the human-readable plan before making changes.
 
 Projects that use only the CLI package's Rust library can declare it with
 `default-features = false` to exclude the executable and native Lore dependency.

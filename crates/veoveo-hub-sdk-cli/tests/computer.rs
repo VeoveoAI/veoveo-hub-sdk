@@ -422,6 +422,45 @@ async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint()
         assert_eq!(result[key], expected, "{args:?}: {result}");
     }
 
+    // Full diagnostics still perform Hub discovery if the managed native credential
+    // or recipient is absent. They do not switch to a stored personal identity.
+    let scratch = tempfile::tempdir().unwrap();
+    let output = in_a_computer(
+        &origin,
+        &[
+            "--json",
+            "--non-interactive",
+            "--timeout",
+            "20",
+            "doctor",
+            "--all",
+            "--repository",
+            "Fixture models",
+        ],
+    )
+    .current_dir(scratch.path())
+    .env_remove("VEOVEO_LORE_REMOTE")
+    .env_remove("LORE_IDENTITY")
+    .env_remove("LORE_ACCESS_TOKEN")
+    .env("LORE_AUTH_PATH", scratch.path().join("auth"))
+    .env("LORE_GLOBAL_PATH", scratch.path().join("global"))
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "diagnostic_failed");
+    let checks = result["checks"].as_array().unwrap();
+    let check = |name: &str| checks.iter().find(|check| check["name"] == name).unwrap();
+    assert_eq!(check("hub_auth")["outcome"], "passed");
+    assert_eq!(check("mcp_discovery")["detail"]["tools"], 2);
+    assert_eq!(check("checkout")["code"], "no_checkout");
+    assert_eq!(check("lore_identity")["outcome"], "failed");
+    assert_eq!(check("repository_access")["outcome"], "skipped");
+    assert!(!result.to_string().contains("openshell:resolve"));
+    assert!(!result.to_string().contains("fixture-principal"));
+
     let output = in_a_computer(&origin, &["--json", "capabilities", "pushed"])
         .output()
         .await

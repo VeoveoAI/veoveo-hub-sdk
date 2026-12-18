@@ -37,6 +37,9 @@ impl Scratch {
             .env_remove("LORE_ACCESS_TOKEN")
             .env_remove("VEOVEO_CLI_BEARER_ENV")
             .env_remove("VEOVEO_CLI_NON_INTERACTIVE")
+            .env_remove("VEOVEO_CLI_TIMEOUT")
+            .env_remove("_VEOVEO_NATIVE_DIRECT_WORKER")
+            .env_remove("_VEOVEO_WORKER_DEADLINE_MS")
             .env_remove("VEOVEO_CLI_KEY_DIRECTORY")
             .env_remove("VEOVEO_CLI_HUB")
             .env_remove("VEOVEO_CLI_PROFILE")
@@ -523,12 +526,34 @@ mode = "local"
         "-m",
         "Seed fixture",
     ]);
-    lore(&["--repository-path", "source", "push"]);
+    let pushed = lore(&["--repository-path", "source", "push"]);
+    assert_eq!(pushed["push"]["branch"], "main");
+    assert_eq!(
+        pushed["push"]["revision"],
+        original["events"][0]["data"]["revision"]
+    );
+    let repeated = lore(&["--repository-path", "source", "push"]);
+    assert_eq!(repeated["push"], pushed["push"]);
     let cloned = lore(&["clone", &remote, "checkout"]);
     assert_eq!(
         cloned["events"][0]["data"]["revision"],
         original["events"][0]["data"]["revision"]
     );
+    let status = lore(&[
+        "--repository-path",
+        "checkout",
+        "status",
+        "--offline",
+        "--no-scan",
+    ]);
+    let head = status["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "head")
+        .unwrap();
+    assert_eq!(pushed["push"]["repository"], head["data"]["repository"]);
+    assert_eq!(pushed["push"]["revision"], head["data"]["revision"]);
     assert_eq!(
         fs::read(scratch.0.join("checkout/original.txt")).unwrap(),
         b"published fixture\n"

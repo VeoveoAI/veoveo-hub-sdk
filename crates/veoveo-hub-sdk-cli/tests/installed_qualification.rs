@@ -1307,10 +1307,135 @@ async fn installed_publication() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderTarget {
+    Main,
+    NewBranch,
+}
+
+fn reader_target(value: Option<&str>) -> Result<ReaderTarget> {
+    match value {
+        None | Some("main") => Ok(ReaderTarget::Main),
+        Some("new-branch") => Ok(ReaderTarget::NewBranch),
+        _ => anyhow::bail!("VEOVEO_QUALIFY_READER_TARGET must be main or new-branch"),
+    }
+}
+
+fn remote_main_entry<'a>(answer: &'a Answer, reference: &Reference) -> Option<&'a Value> {
+    let entry = event(&answer.document, "branch")?;
+    (answer.exit == 0
+        && answer.document["status"] == 0
+        && entry["location"] == "remote"
+        && entry["name"] == MAIN
+        && entry["latest"] == reference.revision
+        && entry["archived"] == false
+        && entry["isCurrent"] == false
+        && entry["id"].as_str().is_some_and(|id| is_hex(id, 32)))
+    .then_some(entry)
+}
+
+async fn remote_main_inventory(
+    runner: &mut Runner,
+    stage_name: &'static str,
+    checkout: &Path,
+    reference: &Reference,
+    previous: Option<&Value>,
+) -> Result<Value> {
+    let answer = runner
+        .command(
+            stage_name,
+            checkout,
+            READ_SECONDS,
+            &["lore", "branch", "list", "--remote"],
+        )
+        .await?;
+    runner.fact(answer.stage, "expectedRevision", json!(reference.revision));
+    if let Some(events) = answer.document["events"].as_array() {
+        runner.fact(
+            answer.stage,
+            "remoteBranchCount",
+            json!(
+                events
+                    .iter()
+                    .filter(|entry| entry["kind"] == "branch")
+                    .count()
+            ),
+        );
+    }
+    if let Some(revision) =
+        event(&answer.document, "branch").and_then(|entry| observed_revision(&entry["latest"]))
+    {
+        runner.fact(answer.stage, "observedRevision", json!(revision));
+    }
+    let main = remote_main_entry(&answer, reference);
+    runner.check(
+        answer.stage,
+        "only_active_expected_remote_main",
+        main.is_some(),
+    )?;
+    let main = main.context("expected one active remote main branch")?;
+    if let Some(previous) = previous {
+        runner.check(
+            answer.stage,
+            "native_remote_inventory_unchanged",
+            main == previous,
+        )?;
+    }
+    Ok(main.clone())
+}
+
+async fn create_reader_branch(
+    runner: &mut Runner,
+    checkout: &Path,
+    reference: &Reference,
+) -> Result<Reference> {
+    let branch = Reference {
+        branch: format!("cliqproof-reader-{}", uuid::Uuid::new_v4().simple()),
+        ..reference.clone()
+    };
+    let answer = runner
+        .command(
+            "create_local_reader_branch",
+            checkout,
+            LOCAL_SECONDS,
+            &["lore", "branch", "create", "--offline", &branch.branch],
+        )
+        .await?;
+    runner.success(&answer)?;
+    runner.fact(answer.stage, "branch", json!(branch.branch));
+    runner.check(
+        answer.stage,
+        "local_branch_created_at_original_head",
+        answer.document["status"] == 0
+            && event(&answer.document, "branch").is_some_and(|entry| {
+                entry["name"] == branch.branch
+                    && entry["latest"] == branch.revision
+                    && entry["isCommit"] == false
+            }),
+    )?;
+    head(runner, "reader_new_branch_head", checkout, &branch).await?;
+    Ok(branch)
+}
+
+fn reader_push_event_matches(answer: &Answer, committed: &Reference) -> bool {
+    event(&answer.document, "branch").is_some_and(|entry| {
+        entry["repository"] == committed.repository
+            && entry["branch"] == committed.branch
+            && entry["localRevision"] == committed.revision
+            && observed_revision(&entry["remoteRevision"]).is_some()
+            && entry["alreadyPushed"] == false
+    })
+}
+
 #[tokio::test]
 #[ignore = "explicitly opted-in denial test using the fixture's existing second reader caller"]
 async fn installed_reader_cannot_push() -> Result<()> {
     opt_in("VEOVEO_QUALIFY_ALLOW_READER_PUSH")?;
+    let target = match std::env::var("VEOVEO_QUALIFY_READER_TARGET") {
+        Ok(value) => reader_target(Some(&value))?,
+        Err(std::env::VarError::NotPresent) => reader_target(None)?,
+        Err(_) => anyhow::bail!("VEOVEO_QUALIFY_READER_TARGET must be main or new-branch"),
+    };
     let reference = Reference {
         repository: expected_hex("VEOVEO_QUALIFY_READER_REPOSITORY_ID", 32)?,
         branch: MAIN.into(),
@@ -1359,12 +1484,35 @@ async fn installed_reader_cannot_push() -> Result<()> {
     )
     .await?;
     let before_stage = head(&mut runner, "reader_original_head", &checkout, &reference).await?;
+    runner.fact(
+        before_stage,
+        "readerTarget",
+        json!(match target {
+            ReaderTarget::Main => "main",
+            ReaderTarget::NewBranch => "new-branch",
+        }),
+    );
     check_fixture_run(&mut runner, before_stage, &checkout)?;
     let before = record_manifest(&mut runner, before_stage, &checkout)?;
     let marker = read_marker(&checkout)?;
+    let (local, remote_before) = match target {
+        ReaderTarget::Main => (reference.clone(), None),
+        ReaderTarget::NewBranch => {
+            let inventory = remote_main_inventory(
+                &mut runner,
+                "reader_remote_inventory_before",
+                &checkout,
+                &reference,
+                None,
+            )
+            .await?;
+            let local = create_reader_branch(&mut runner, &checkout, &reference).await?;
+            (local, Some(inventory))
+        }
+    };
     let denied_marker = format!("cliqproof-reader-{}", uuid::Uuid::new_v4().simple());
     write_marker(&checkout, &marker, &denied_marker)?;
-    commit_marker(&mut runner, &checkout, &reference, &denied_marker).await?;
+    let committed = commit_marker(&mut runner, &checkout, &local, &denied_marker).await?;
     factory_authority(
         &mut runner,
         "before_reader_push_authority",
@@ -1400,6 +1548,35 @@ async fn installed_reader_cannot_push() -> Result<()> {
         "partialPushPresent",
         json!(denied.document.get("partialPush").is_some()),
     );
+    let attempted = if target == ReaderTarget::NewBranch {
+        runner.fact(denied.stage, "repository", json!(committed.repository));
+        runner.fact(denied.stage, "branch", json!(committed.branch));
+        runner.fact(denied.stage, "expectedRevision", json!(committed.revision));
+        if let Some(entry) = event(&denied.document, "branch") {
+            runner.fact(
+                denied.stage,
+                "observedRevision",
+                json!(observed_revision(&entry["localRevision"])),
+            );
+            runner.fact(
+                denied.stage,
+                "pushRemoteRevision",
+                json!(observed_revision(&entry["remoteRevision"])),
+            );
+            runner.fact(
+                denied.stage,
+                "pushAlreadyPushed",
+                json!(entry["alreadyPushed"].as_bool()),
+            );
+        }
+        runner.check(
+            denied.stage,
+            "exact_new_branch_push_event",
+            reader_push_event_matches(&denied, &committed),
+        )
+    } else {
+        Ok(())
+    };
     let refusal = runner.check(
         denied.stage,
         "native_authorization_refusal",
@@ -1407,6 +1584,19 @@ async fn installed_reader_cannot_push() -> Result<()> {
     );
     // Read back the remote even if the returned result did not prove a denial.
     // An unchanged checkout cannot make an unrelated error an authorization refusal.
+    let inventory_reconciliation = if let Some(previous) = remote_before.as_ref() {
+        remote_main_inventory(
+            &mut runner,
+            "reader_remote_inventory_after",
+            &checkout,
+            &reference,
+            Some(previous),
+        )
+        .await
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
     let fresh = scratch.path().join("reader-fresh");
     clone(
         &mut runner,
@@ -1434,6 +1624,8 @@ async fn installed_reader_cannot_push() -> Result<()> {
     scratch
         .close()
         .map_err(|_| anyhow::anyhow!("could not clean the disposable reader directories"))?;
+    inventory_reconciliation?;
+    attempted?;
     refusal?;
     runner.finish();
     Ok(())
@@ -1560,6 +1752,131 @@ fn restricted_mcp_denial(answer: &Answer) -> bool {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    #[test]
+    fn reader_target_is_explicit_and_never_falls_back() {
+        assert_eq!(reader_target(None).unwrap(), ReaderTarget::Main);
+        assert_eq!(reader_target(Some("main")).unwrap(), ReaderTarget::Main);
+        assert_eq!(
+            reader_target(Some("new-branch")).unwrap(),
+            ReaderTarget::NewBranch
+        );
+        for value in ["", "new", "MAIN", " new-branch", "main,new-branch"] {
+            assert!(reader_target(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn reader_remote_inventory_requires_only_the_same_active_main_entry() {
+        let reference = Reference {
+            repository: "a".repeat(32),
+            branch: MAIN.into(),
+            revision: "b".repeat(64),
+        };
+        let entry = json!({
+            "location": "remote", "id": "c".repeat(32), "name": MAIN,
+            "latest": reference.revision, "archived": false, "isCurrent": false,
+            "category": "main", "stack": [], "creator": "synthetic", "created": 1,
+        });
+        let answer = |entries: Vec<Value>| Answer {
+            stage: 0,
+            exit: 0,
+            document: json!({"status": 0, "events": entries.into_iter().map(|data| json!({"kind": "branch", "data": data})).collect::<Vec<_>>()}),
+        };
+        let original = answer(vec![entry.clone()]);
+        let before = remote_main_entry(&original, &reference).unwrap();
+        assert_eq!(
+            remote_main_entry(&answer(vec![entry.clone()]), &reference),
+            Some(before)
+        );
+        let mut changed = entry.clone();
+        changed["id"] = json!("d".repeat(32));
+        assert_ne!(
+            remote_main_entry(&answer(vec![changed]), &reference),
+            Some(before)
+        );
+        assert!(remote_main_entry(&answer(vec![]), &reference).is_none());
+        assert!(
+            remote_main_entry(&answer(vec![entry.clone(), entry.clone()]), &reference).is_none()
+        );
+        let mut new_branch = entry.clone();
+        new_branch["name"] = json!("cliqproof-reader-00000000000000000000000000000001");
+        assert!(remote_main_entry(&answer(vec![entry.clone(), new_branch]), &reference).is_none());
+        for (key, wrong) in [
+            ("location", json!("local")),
+            ("name", json!("other")),
+            ("latest", json!("d".repeat(64))),
+            ("archived", json!(true)),
+            ("isCurrent", json!(true)),
+            ("id", Value::Null),
+        ] {
+            let mut wrong_entry = entry.clone();
+            wrong_entry[key] = wrong;
+            assert!(remote_main_entry(&answer(vec![wrong_entry]), &reference).is_none());
+        }
+        let mut failed = answer(vec![entry.clone()]);
+        failed.exit = 1;
+        assert!(remote_main_entry(&failed, &reference).is_none());
+        let mut failed = answer(vec![entry]);
+        failed.document["status"] = json!(1);
+        assert!(remote_main_entry(&failed, &reference).is_none());
+    }
+
+    #[test]
+    fn new_branch_denial_requires_the_exact_attempt_event_and_native_refusal() {
+        let committed = Reference {
+            repository: "a".repeat(32),
+            branch: "cliqproof-reader-00000000000000000000000000000001".into(),
+            revision: "b".repeat(64),
+        };
+        let entry = json!({
+            "repository": committed.repository, "branch": committed.branch,
+            "localRevision": committed.revision, "remoteRevision": "c".repeat(64),
+            "alreadyPushed": false,
+        });
+        let answer = |entries: Vec<Value>, status: i32| Answer {
+            stage: 0,
+            exit: 1,
+            document: json!({"status": 1, "error": {"code": "command_failed", "message": format!("native Lore command failed (Lore status {status})")}, "events": entries.into_iter().map(|data| json!({"kind": "branch", "data": data})).collect::<Vec<_>>()}),
+        };
+        let valid = answer(vec![entry.clone()], 17);
+        assert!(reader_push_event_matches(&valid, &committed) && native_reader_denial(&valid));
+        let mut zero_remote = entry.clone();
+        zero_remote["remoteRevision"] = json!("0".repeat(64));
+        assert!(reader_push_event_matches(
+            &answer(vec![zero_remote], 17),
+            &committed
+        ));
+        let internal = answer(vec![entry.clone()], -1);
+        assert!(
+            reader_push_event_matches(&internal, &committed) && !native_reader_denial(&internal)
+        );
+        assert!(!reader_push_event_matches(&answer(vec![], 17), &committed));
+        assert!(!reader_push_event_matches(
+            &answer(vec![entry.clone(), entry.clone()], 17),
+            &committed
+        ));
+        for (key, wrong) in [
+            ("repository", json!("d".repeat(32))),
+            ("branch", json!(MAIN)),
+            ("localRevision", json!("d".repeat(64))),
+            ("remoteRevision", Value::Null),
+            ("alreadyPushed", json!(true)),
+        ] {
+            let mut wrong_entry = entry.clone();
+            wrong_entry[key] = wrong;
+            assert!(!reader_push_event_matches(
+                &answer(vec![wrong_entry], 17),
+                &committed
+            ));
+        }
+        for key in ["push", "partialPush"] {
+            let mut acknowledged = answer(vec![entry.clone()], 17);
+            acknowledged.document[key] = json!({"repository": committed.repository, "branch": committed.branch, "revision": committed.revision});
+            assert!(reader_push_event_matches(&acknowledged, &committed));
+            assert!(!native_reader_denial(&acknowledged));
+        }
+    }
 
     #[test]
     fn native_status_evidence_accepts_only_the_canonical_signed_diagnostic() {

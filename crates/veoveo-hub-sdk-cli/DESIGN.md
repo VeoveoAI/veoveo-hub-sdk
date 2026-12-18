@@ -549,13 +549,23 @@ checkout code or applies an installation plan.
    the acknowledged receipt and any `push_completed` outcome.
 2. A second caller must have a direct reader grant and the matching native
    identity. Both writing scenarios require the selected fixture server and a
-   regular `openshell/run` with execute permission on Unix. The reader commits
-   a local marker and attempts one push. Evidence records the signed native
+   regular `openshell/run` with execute permission on Unix. The reader target
+   defaults to `main`. An explicit `VEOVEO_QUALIFY_READER_TARGET=new-branch`
+   selects a separate test of remote branch creation. The driver first lists
+   native remote branches from the clone and requires only active `main` at
+   the supplied revision. It creates a fresh `cliqproof-reader-` branch offline
+   at the same head. Neither target falls back to the other. The reader commits
+   a local marker, confirms the new local head and rechecks the main fixture
+   authority before attempting one push. The new-branch test additionally
+   requires the push event to identify the exact repository, new branch and
+   local revision with `alreadyPushed` false. Evidence records the signed native
    status from the CLI’s fixed diagnostic when present, and the presence of
    complete and partial push receipts, before evaluating the refusal. Only
    native authorization refusal (status 17 without either receipt) qualifies.
-   For any returned push result the driver independently clones again to check
-   the original head and file manifest, even when the refusal assertion fails.
+   For any returned push result the driver independently clones main again to
+   check the original head, marker and file manifest, even when the refusal
+   assertion fails. The new-branch test also verifies that the authenticated
+   remote branch inventory remains exactly the original main entry.
    Reconciliation cannot turn an unexpected status into a permission denial.
    The write is never retried.
 3. After the owner removes the grant outside the driver, the same authenticated

@@ -95,18 +95,38 @@ Set these inputs for the reader run.
 - `VEOVEO_QUALIFY_READER_REVISION` (current independently verified head)
 - `VEOVEO_QUALIFY_READER_SERVER` (same exact fixture server slug)
 - `VEOVEO_QUALIFY_READER_CALLER` (expected second caller's principal, private)
+- `VEOVEO_QUALIFY_READER_TARGET` (optional, `main` by default)
 
 ```sh
 cargo test --locked -p veoveo-hub-sdk-cli --test installed_qualification installed_reader_cannot_push -- --ignored --exact --nocapture
 ```
 
-The driver verifies the reader role and fixture before locally committing a
-marker and attempting one native push. The report retains the signed native
-status from the CLI’s fixed diagnostic and whether either push receipt is
-present. Only native status 17 without a receipt qualifies. A fresh clone must
-retain the expected head and original ordinary file manifest, even when the
-returned push result fails the refusal check. Reconciliation does not retry a
-write or establish a permission denial for an unexpected status.
+For a separately approved attempt to create a new remote branch, explicitly set
+`VEOVEO_QUALIFY_READER_TARGET=new-branch` and run the same ignored test.
+
+```sh
+VEOVEO_QUALIFY_READER_TARGET=new-branch cargo test --locked -p veoveo-hub-sdk-cli --test installed_qualification installed_reader_cannot_push -- --ignored --exact --nocapture
+```
+
+The driver requires the native remote branch list to contain only active `main`
+at the expected head. It creates a unique local branch offline at that same
+head. The first push checks permission to create a remote branch before
+uploading revisions. The two targets are independent. The driver never switches
+targets after a failure.
+
+Both targets verify the reader role and fixture before locally committing a
+marker and attempting one native push. The new-branch target also requires the
+push event to identify the exact repository, generated branch and local commit
+with `alreadyPushed=false`. The report retains the signed native status
+from the CLI’s fixed diagnostic and whether either push receipt is present.
+Only native status 17 without a receipt qualifies. A fresh main clone must
+retain the expected head, marker, executable run file and original ordinary
+file manifest, even when the returned push result fails the refusal check.
+The new-branch target also requires the native remote inventory to remain
+unchanged. Reconciliation does not retry a write or establish a permission
+denial for an unexpected status. In particular, native status `-1` on an
+existing-main attempt indicates an internal error and leaves the authorization
+refusal unproved.
 
 ### Restricted repository access
 

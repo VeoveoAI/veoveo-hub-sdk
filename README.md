@@ -105,8 +105,11 @@ existing watch. It waits for the exact pushed revision to serve. A plain `lore p
 works for any native repository. Use `veoveo factory watch` explicitly to start
 watching the current repository.
 Use `veoveo factory select <server> --current` to explicitly select its branch.
-`lore activity`, `lore access <repository>`, and `computer status` read the relevant
-MCP tools. `computer restart` requests a restart of the caller's Computer.
+`lore activity` and `lore access <repository>` read the caller's MCP tools.
+Run `veoveo computer status` inside a managed Computer. The
+[Console Computer tool](https://github.com/VeoveoAI/veoveo-mcp-console/blob/main/crates/veoveo-mcp-console/DESIGN.md#the-computer-tool)
+requires the Computers profile. A standalone profile may discover the tool
+and still be refused when it calls it. Only `computer restart` requests a restart.
 
 Agents can verify existing Hub and Lore sign-ins and inspect a working tree without
 opening a browser or waiting for approval. In a Computer the runtime supplies
@@ -114,11 +117,28 @@ the sign-ins.
 
 ```sh
 veoveo --non-interactive --json login
-veoveo --non-interactive --json doctor
+veoveo --non-interactive --json --timeout 90 doctor --all
+veoveo --non-interactive --json doctor --all --repository demo
 veoveo --non-interactive --json lore login
 veoveo --json lore status
 veoveo --json factory list
 ```
+
+`doctor` checks the effective Hub connection and MCP discovery. `doctor --all`
+uses the same native Lore sign-in and transport as ordinary repository commands,
+checks whether the current or named repository is visible to that identity,
+and reports failed or skipped checks with elapsed time and suggested actions.
+It never requests a new human approval. Without a remote checkout, pass
+`--repository` to include this check. Use `veoveo --json tools` to inspect
+specific MCP tool names. To verify file transfer, clone into an empty directory
+and compare the revision and file contents with the expected result.
+`--timeout <seconds>` (or `VEOVEO_CLI_TIMEOUT`) accepts 1 through 86400 seconds.
+The default for `doctor --all` is 90 seconds. Other unattended commands get
+10 minutes, or one hour for native Lore work. Individual operations can have
+shorter limits. On a timed-out write, inspect its Task or repository
+state before retrying. A native push reports an acknowledged `push` receipt in
+JSON. A Factory wait failure retains that receipt. A partially acknowledged push
+reports `partialPush` on failure.
 
 Redirected input or output and `--json` default to noninteractive. An agent can
 also set `VEOVEO_CLI_NON_INTERACTIVE=true`. Missing sign-ins exit with a
@@ -134,11 +154,15 @@ for signing release builds.
 Generate a shell completion script with `veoveo completions zsh`, `veoveo
 completions bash`, `veoveo completions fish`, or `veoveo completions powershell`.
 
-Installation operators can inspect desired pins offline and use their existing
-installer to compare them with live state.
+Installation operators can inspect desired pins offline. For live checks use the
+[installer from the installation checkout](https://github.com/VeoveoAI/veoveo-template-installation/blob/main/installer/README.md)
+with support for diagnostic JSON. The preflight example allows for 50 GiB of
+additional writes. Substitute the expected peak for the work you plan to run.
 
 ```sh
 veoveo installation versions --repository /path/to/installation
+veoveo installation doctor --repository /path/to/installation --private /path/to/private
+veoveo --json installation preflight --repository /path/to/installation --private /path/to/private --peak-bytes 53687091200
 veoveo installation plan --repository /path/to/installation --private /path/to/private
 veoveo installation verify --repository /path/to/installation --private /path/to/private --json
 ```
@@ -147,8 +171,9 @@ veoveo installation verify --repository /path/to/installation --private /path/to
 identity-check` delegate to `veoveo-installer`. Use `--installer` or
 `VEOVEO_INSTALLER` to select it. Delegated commands require `--private` or
 `VEOVEO_INSTALLER_PRIVATE`. Offline `installation versions` reads the public
-component lock directly. A plan exits 2 when there are differences or some state
-could not be read.
+component lock directly. A plan exits 0 when state matches, 2 for differences,
+3 for unreadable state, 4 when both occur, and 1 when planning fails. Review
+the diagnostic checks and the human-readable plan before making changes.
 
 Projects that use only the CLI package's Rust library can declare it with
 `default-features = false` to exclude the executable and native Lore dependency.

@@ -531,10 +531,22 @@ struct State {
 enum Unrenewed {
     /// The sign-in can no longer renew: the Hub refused it, it expired, it holds no
     /// refresh token or its grant was removed. A new `login` resolves it.
-    Ended(String),
+    Ended {
+        code: TokenErrorCode,
+        reason: String,
+    },
     /// No answer came from the Hub's token endpoint: the grant keeps its refresh token
     /// and renews again.
     Unanswered(String),
+}
+
+impl Unrenewed {
+    fn ended(reason: String) -> Self {
+        Self::Ended {
+            code: TokenErrorCode::InvalidGrant,
+            reason,
+        }
+    }
 }
 
 impl fmt::Debug for GrantBearer {
@@ -627,10 +639,13 @@ impl GrantBearer {
         }
         match self.renew().await {
             Ok(bearer) => Ok(bearer),
-            Err(Unrenewed::Ended(reason)) => Err(CallError::Transport(format!(
-                "{reason}; run `{} --reauthenticate`",
-                login_command(&self.inner.hub, &self.inner.profile),
-            ))),
+            Err(Unrenewed::Ended { code, reason }) => Err(CallError::Refused {
+                error: code,
+                description: Some(format!(
+                    "{reason}; run `{} --reauthenticate`",
+                    login_command(&self.inner.hub, &self.inner.profile),
+                )),
+            }),
             Err(Unrenewed::Unanswered(reason)) => {
                 self.state().unanswered = Some((Instant::now() + RENEW_AGAIN, reason.clone()));
                 self.held().ok_or(CallError::Transport(reason))
@@ -650,7 +665,7 @@ impl GrantBearer {
             .load(&inner.hub, &inner.profile)
             .map_err(|error| Unrenewed::Unanswered(format!("{error:#}")))?
             .ok_or_else(|| {
-                Unrenewed::Ended(format!(
+                Unrenewed::ended(format!(
                     "the sign-in to {} for profile {} was removed",
                     inner.hub.origin().ascii_serialization(),
                     inner.profile
@@ -696,7 +711,7 @@ async fn renew(
 ) -> Result<Grant, Unrenewed> {
     let refresh = grant
         .renewable(Utc::now())
-        .map_err(Unrenewed::Ended)?
+        .map_err(Unrenewed::ended)?
         .clone();
     let form = [
         ("grant_type", "refresh_token"),
@@ -711,7 +726,7 @@ async fn renew(
             Ok(response) => {
                 let renewed = grant.renewed(response, requested_at);
                 grants.replace(&renewed).map_err(|error| {
-                    Unrenewed::Ended(format!(
+                    Unrenewed::ended(format!(
                         "the Hub renewed the sign-in, but storing it failed: {error:#}"
                     ))
                 })?;
@@ -720,7 +735,7 @@ async fn renew(
             Err(TokenFailure::Refused(refusal)) if refusal.error == TokenErrorCode::ServerError => {
                 return Err(Unrenewed::Unanswered(format!(
                     "the Hub cannot renew the sign-in now: {}",
-                    oauth::refusal_text(&refusal)
+                    oauth::refusal_code(&refusal)
                 )));
             }
             Err(TokenFailure::Refused(refusal)) => {
@@ -734,10 +749,13 @@ async fn renew(
                     Ok(_) => String::new(),
                     Err(error) => format!(" (removing its refresh token failed: {error:#})"),
                 };
-                return Err(Unrenewed::Ended(format!(
-                    "the Hub refused to renew the sign-in: {}{stored}",
-                    oauth::refusal_text(&refusal)
-                )));
+                return Err(Unrenewed::Ended {
+                    code: refusal.error,
+                    reason: format!(
+                        "the Hub refused to renew the sign-in: {}{stored}",
+                        oauth::refusal_code(&refusal)
+                    ),
+                });
             }
             Err(TokenFailure::Unsent(reason)) => {
                 return Err(Unrenewed::Unanswered(format!(

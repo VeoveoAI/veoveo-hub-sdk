@@ -274,6 +274,12 @@ That adapter supplies the negotiated capability upstream, waits on the canonical
 subscription and returns the terminal result with its canonical Task ID. It shares
 the original Task and authority. The typed `veoveo://tasks/{task_id}` resource exposes
 current status and terminal result without introducing another task store.
+The generic named tool call's optional `CallByName::on_task` observes the accepted
+Task's opaque identifier before the client waits on its subscription. If waiting
+times out, the caller can retain that identifier and inspect the existing Task
+without replaying the admitted call or automatically requesting its cancellation.
+The standard related-Task metadata key is public for contract and client consumers
+as well as the server, so result readers need no server feature.
 
 ## Stateless Transport And Explicit State
 

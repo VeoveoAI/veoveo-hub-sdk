@@ -8,7 +8,10 @@ use anyhow::Result;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use serde::Serialize;
 use serde_json::{Value, json};
-use veoveo_hub_sdk::{client::HubClient, hub::HubToolName};
+use veoveo_hub_sdk::{
+    client::{CallError, HubClient},
+    hub::HubToolName,
+};
 
 use crate::model::{ChatModel, Message, function};
 
@@ -71,7 +74,19 @@ pub async fn ask(
     model: &ChatModel,
     request: &str,
     limits: Limits,
+    observe: impl FnMut(&Step),
+) -> Result<Transcript> {
+    ask_with_tasks(client, model, request, limits, observe, |_| {}).await
+}
+
+/// Also observe Task identifiers at admission, before awaiting their results.
+pub async fn ask_with_tasks(
+    client: &HubClient,
+    model: &ChatModel,
+    request: &str,
+    limits: Limits,
     mut observe: impl FnMut(&Step),
+    observe_task: impl Fn(&str) + Clone + Send + 'static,
 ) -> Result<Transcript> {
     let tools = client.tools().await?.items;
     let functions: Vec<Value> = tools.iter().map(function).collect();
@@ -105,8 +120,9 @@ pub async fn ask(
                 &call.function.name,
                 &call.function.arguments,
                 limits,
+                observe_task.clone(),
             )
-            .await;
+            .await?;
             observe(&step);
             messages.push(Message::tool(call.id, step.result.to_string()));
             transcript.steps.push(step);
@@ -117,7 +133,13 @@ pub async fn ask(
 
 /// Run one tool call. A refusal, a malformed argument string and a failed Task all come
 /// back as an error result for the model to read.
-async fn run(client: &HubClient, tool: &str, arguments: &str, limits: Limits) -> Step {
+async fn run(
+    client: &HubClient,
+    tool: &str,
+    arguments: &str,
+    limits: Limits,
+    observe_task: impl Fn(&str) + Clone + Send + 'static,
+) -> Result<Step> {
     let parsed = if arguments.trim().is_empty() {
         Ok(JsonObject::new())
     } else {
@@ -126,7 +148,7 @@ async fn run(client: &HubClient, tool: &str, arguments: &str, limits: Limits) ->
     let (arguments, outcome) = match parsed {
         Ok(object) => (
             Value::Object(object.clone()),
-            call(client, tool, object, limits).await,
+            call(client, tool, object, limits, observe_task).await,
         ),
         Err(error) => (
             Value::String(arguments.to_owned()),
@@ -135,20 +157,35 @@ async fn run(client: &HubClient, tool: &str, arguments: &str, limits: Limits) ->
             )),
         ),
     };
-    match outcome {
+    Ok(match outcome {
         Ok(result) => Step {
             tool: tool.to_owned(),
             arguments,
             is_error: result.is_error == Some(true),
             result: result_value(&result),
         },
+        // Don't ask the model to repeat a call whose effect is unknown or that
+        // requires external input. Retain its observed Task in the CLI report.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<CallError>(),
+                Some(CallError::Timeout(_) | CallError::Transport(_) | CallError::InputRequired)
+            ) =>
+        {
+            return Err(error);
+        }
         Err(error) => Step {
             tool: tool.to_owned(),
             arguments,
             is_error: true,
-            result: json!({ "isError": true, "error": format!("{error:#}") }),
+            result: json!({ "isError": true, "error": match error.downcast_ref::<CallError>() {
+                Some(CallError::Rejected { .. }) => "the Hub rejected the tool request",
+                Some(CallError::Refused { .. }) => "the Hub refused authorization for the tool",
+                Some(CallError::Task { .. }) => "the Task ended without a successful result",
+                _ => "the tool call did not return a usable result",
+            } }),
         },
-    }
+    })
 }
 
 async fn call(
@@ -156,12 +193,29 @@ async fn call(
     tool: &str,
     arguments: JsonObject,
     limits: Limits,
+    observe_task: impl Fn(&str) + Clone + Send + 'static,
 ) -> Result<CallToolResult> {
     let name = HubToolName::parse(tool)?;
-    Ok(client
+    let result = client
         .call_tool(name, arguments)
+        .on_task(observe_task.clone())
         .timeout(limits.tool_deadline)
-        .await?)
+        .await?;
+    if let Some(task) = related_task_id(&result) {
+        observe_task(task);
+    }
+    Ok(result)
+}
+
+/// The canonical related Task ID a tool result names, when present.
+pub fn related_task_id(result: &CallToolResult) -> Option<&str> {
+    result
+        .meta
+        .as_ref()?
+        .0
+        .get(veoveo_hub_sdk::RELATED_TASK_META_KEY)?
+        .get("taskId")?
+        .as_str()
 }
 
 /// A tool result as the model reads it: its text, its structured content, and each

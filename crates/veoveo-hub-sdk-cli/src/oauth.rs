@@ -68,8 +68,7 @@ pub async fn discover(
     let server: ServerMetadata = fetch(http, &metadata_url).await?;
     ensure!(
         &server.issuer == issuer,
-        "{metadata_url} names the issuer {}, not {issuer}",
-        server.issuer
+        "the authorization metadata names a different issuer"
     );
     let authorization_endpoint = server
         .authorization_endpoint
@@ -105,7 +104,7 @@ fn endpoint_url(hub: &Url, member: &str, url: &Url) -> Result<()> {
     match url.scheme() {
         "https" => {}
         "http" if hub.scheme() == "http" => {}
-        scheme => bail!("the Hub's {member} uses {scheme}; sign-in needs https"),
+        _ => bail!("the Hub's {member} uses an unsupported scheme; sign-in needs https"),
     }
     ensure!(
         url.host_str().is_some_and(|host| !host.is_empty())
@@ -127,23 +126,24 @@ fn protected_resource_metadata_url(resource: &Url) -> Url {
 }
 
 async fn fetch<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &Url) -> Result<T> {
+    let origin = url.origin().ascii_serialization();
     let response = http
         .get(url.clone())
         .header(ACCEPT, "application/json")
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|error| anyhow!("discovery at {url} failed: {}", describe(&error)))?;
+        .map_err(|error| anyhow!("discovery at {origin} failed: {}", describe(&error)))?;
     let status = response.status();
     ensure!(
         status == StatusCode::OK,
-        "discovery at {url} answered HTTP {status}"
+        "discovery at {origin} answered HTTP {status}"
     );
     let body = response
         .bytes()
         .await
-        .map_err(|error| anyhow!("discovery at {url} failed: {}", describe(&error)))?;
-    serde_json::from_slice(&body).with_context(|| format!("{url} answered with no metadata"))
+        .map_err(|error| anyhow!("discovery at {origin} failed: {}", describe(&error)))?;
+    serde_json::from_slice(&body).with_context(|| format!("{origin} answered with no metadata"))
 }
 
 /// An RFC 6749 §5.1 token response.
@@ -187,31 +187,18 @@ impl fmt::Display for TokenFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsent(reason) => write!(f, "the token endpoint is unreachable: {reason}"),
-            Self::Refused(refusal) => write!(f, "the Hub refused: {}", refusal_text(refusal)),
+            Self::Refused(refusal) => write!(f, "the Hub refused: {}", refusal_code(refusal)),
             Self::Unconfirmed(reason) => write!(f, "no answer arrived: {reason}"),
         }
     }
 }
 
-/// An OAuth error as its RFC 6749 §5.2 code and description.
-pub(crate) fn refusal_text(refusal: &TokenErrorResponse) -> String {
-    let code = serde_json::to_value(refusal.error)
+/// An OAuth error as its RFC 6749 §5.2 code; provider descriptions stay private.
+pub(crate) fn refusal_code(refusal: &TokenErrorResponse) -> String {
+    serde_json::to_value(refusal.error)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{:?}", refusal.error));
-    match refusal.error_description.as_deref() {
-        Some(description) => format!("{code} ({})", printable(description)),
-        None => code,
-    }
-}
-
-/// RFC 6749 §5.2 limits error text to printable ASCII; anything else is dropped before
-/// it reaches a terminal.
-pub(crate) fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|character| matches!(character, ' '..='~'))
-        .take(300)
-        .collect()
+        .unwrap_or_else(|| format!("{:?}", refusal.error))
 }
 
 /// One form POST to a token endpoint that may take `timeout`.
@@ -256,10 +243,9 @@ pub(crate) async fn token_request(
         TokenFailure::Unconfirmed("the token endpoint's answer holds no token".into())
     })?;
     if !token.token_type.eq_ignore_ascii_case("bearer") {
-        return Err(TokenFailure::Unconfirmed(format!(
-            "the token endpoint issued a {} token, not a Bearer token",
-            printable(&token.token_type)
-        )));
+        return Err(TokenFailure::Unconfirmed(
+            "the token endpoint issued an unsupported token type".into(),
+        ));
     }
     Ok(token)
 }
@@ -288,7 +274,7 @@ pub(crate) async fn revoke(
     }
     let body = response.bytes().await.unwrap_or_default();
     Err(match serde_json::from_slice::<TokenErrorResponse>(&body) {
-        Ok(refusal) => refusal_text(&refusal),
+        Ok(refusal) => refusal_code(&refusal),
         Err(_) => format!("the revocation endpoint answered HTTP {status}"),
     })
 }
@@ -310,16 +296,15 @@ pub fn s256_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-/// A reqwest error and its causes, which name addresses but never request bodies.
+/// A bounded, credential-free transport diagnostic, without provider URLs or bodies.
 pub(crate) fn describe(error: &reqwest::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
+    if error.is_timeout() {
+        "the request timed out".into()
+    } else if error.is_connect() {
+        "could not connect to the endpoint".into()
+    } else {
+        "the request or response could not be completed".into()
     }
-    text
 }
 
 #[cfg(test)]
@@ -360,7 +345,11 @@ mod tests {
     }
 
     #[test]
-    fn error_text_keeps_only_printable_ascii() {
-        assert_eq!(printable("bad\u{1b}[31m grant\n"), "bad[31m grant");
+    fn refusal_codes_do_not_include_provider_error_descriptions() {
+        let refusal: TokenErrorResponse = serde_json::from_str(
+            r#"{"error":"invalid_grant","error_description":"fixture-private-response"}"#,
+        )
+        .unwrap();
+        assert_eq!(refusal_code(&refusal), "invalid_grant");
     }
 }

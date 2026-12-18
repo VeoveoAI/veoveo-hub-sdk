@@ -21,7 +21,9 @@ use veoveo_hub_sdk_cli::{
 };
 use veoveo_types::{OAuthClientId, ResourceUri, ScopeName};
 
+mod automation;
 mod context;
+mod diagnostics;
 mod installation;
 mod lore_client;
 mod native_transport;
@@ -35,7 +37,7 @@ const SIGN_IN_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 #[command(
     name = "veoveo",
     version,
-    after_help = "Examples\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo status\n  veoveo capabilities console\n  veoveo --non-interactive --json factory list\n  veoveo --interactive lore login\n  veoveo lore clone demo\n  veoveo lore status"
+    after_help = "Examples\n  veoveo --hub https://veoveo.example.com --interactive login\n  veoveo status\n  veoveo doctor --all\n  veoveo --non-interactive --json --timeout 60 tools\n  veoveo capabilities console\n  veoveo --non-interactive --json factory list\n  veoveo --interactive lore login\n  veoveo lore clone demo\n  veoveo lore status"
 )]
 struct Cli {
     #[command(flatten)]
@@ -98,6 +100,9 @@ struct HubArgs {
         global = true
     )]
     non_interactive: bool,
+    /// Limit the whole invocation in seconds, including setup and waiting.
+    #[arg(long, env = "VEOVEO_CLI_TIMEOUT", global = true, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    timeout: Option<u64>,
     /// Allow human approval even with redirected input or output.
     #[arg(long, global = true)]
     interactive: bool,
@@ -113,7 +118,14 @@ enum Command {
     /// Summarize the current Hub and Factory routes.
     Status,
     /// Check local connection settings and read the caller's MCP capabilities.
-    Doctor,
+    Doctor {
+        /// Also verify native Lore transport, identity and repository access.
+        #[arg(long)]
+        all: bool,
+        /// Check an explicit repository by name or ID instead of the current checkout.
+        #[arg(long, requires = "all")]
+        repository: Option<String>,
+    },
     /// Search available MCP tools by name or description.
     Capabilities {
         filter: Option<String>,
@@ -163,7 +175,7 @@ enum HubCommand {
         /// The arguments as a JSON object.
         #[arg(default_value = "{}")]
         arguments: String,
-        #[arg(long, default_value_t = 600)]
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86400))]
         timeout_seconds: u64,
     },
     /// Let a chat model work on a request with the caller's tools.
@@ -231,12 +243,26 @@ struct AskArgs {
     max_tokens: u32,
     #[arg(long, default_value_t = 16)]
     max_turns: usize,
-    #[arg(long, default_value_t = 600)]
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86400))]
     tool_timeout_seconds: u64,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("Error: could not start the CLI runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = runtime.block_on(main_async());
+    // A timed-out read-only native checkout inspection may still be draining locally.
+    // Native mutations run under the separately reaped worker boundary.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    status
+}
+
+async fn main_async() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 1 {
         let _ = Cli::command().print_help();
@@ -261,33 +287,60 @@ async fn main() -> ExitCode {
         Err(error) => error.exit(),
     };
     let json_errors = cli.hub.json;
-    let result = match veoveo_hub_sdk::tls::install() {
-        Ok(()) => execute(cli).await,
-        Err(error) => Err(error.into()),
+    let read_only = cli.command.read_only();
+    let native_worker = matches!(&cli.command, Command::Lore(args) if args.native_command());
+    let diagnostic = matches!(&cli.command, Command::Doctor { all: true, .. });
+    let default_limit = if native_worker {
+        3600
+    } else if diagnostic {
+        90
+    } else {
+        600
     };
-    let Err(error) = result else {
-        return ExitCode::SUCCESS;
-    };
-    if let Some(exit) = error.downcast_ref::<CommandExit>() {
-        return ExitCode::from(exit.0);
-    }
-    if !json_errors {
-        eprintln!("Error: {error:?}");
-    } else if !error.is::<ReportedError>() {
-        let code = if error.is::<SignInRequired>() || error.is::<SignInUnavailable>() {
-            "sign_in_required"
-        } else {
-            "command_failed"
-        };
-        write_error(1, code, &error.to_string());
-    }
-    ExitCode::FAILURE
+    let budget =
+        automation::Budget::new(cli.hub.timeout.or_else(|| {
+            (!cli.hub.allows_interactive_login() || diagnostic).then_some(default_limit)
+        }));
+    budget
+        .scope(async move {
+            let result = match veoveo_hub_sdk::tls::install() {
+                Ok(())
+                    if budget
+                        .deadline()
+                        .is_some_and(|deadline| deadline <= tokio::time::Instant::now()) =>
+                {
+                    Err(automation::DeadlineExceeded.into())
+                }
+                Ok(())
+                    if native_worker
+                        || diagnostic
+                        || matches!(&cli.command, Command::Installation(_)) =>
+                {
+                    execute(cli).await
+                }
+                Ok(()) => budget.run(execute(cli)).await,
+                Err(error) => Err(error.into()),
+            };
+            let Err(error) = result else {
+                return ExitCode::SUCCESS;
+            };
+            if let Some(exit) = error.downcast_ref::<CommandExit>() {
+                return ExitCode::from(exit.0);
+            }
+            if !json_errors {
+                eprintln!("Error: {error:?}");
+            } else if !error.is::<ReportedError>() {
+                let _ = print_json(&automation::document(&error, read_only));
+            }
+            ExitCode::FAILURE
+        })
+        .await
 }
 
 fn write_error(status: u8, code: &str, message: &str) {
     println!(
         "{}",
-        serde_json::json!({"status": status, "error": {"code": code, "message": message}})
+        serde_json::json!({"status": status, "error": {"code": code, "message": message, "retryable": false, "nextAction": "See veoveo --help and correct the arguments."}})
     );
 }
 
@@ -300,7 +353,7 @@ async fn execute(mut cli: Cli) -> Result<()> {
         Command::Lore(args) => args.uses_context(),
         _ => true,
     };
-    if needs_defaults && !matches!(&cli.command, Command::Doctor) {
+    if needs_defaults && !matches!(&cli.command, Command::Doctor { .. }) {
         hub.apply_context()?;
     }
     match cli.command {
@@ -319,7 +372,11 @@ async fn execute(mut cli: Cli) -> Result<()> {
         Command::Installation(args) => installation::run(args, json).await,
         Command::Whoami => platform::identity(hub, false).await,
         Command::Status => platform::identity(hub, true).await,
-        Command::Doctor => platform::doctor(hub).await,
+        Command::Doctor {
+            all: true,
+            repository,
+        } => diagnostics::all(hub, repository).await,
+        Command::Doctor { all: false, .. } => platform::doctor(hub).await,
         Command::Capabilities { filter, schema } => {
             platform::capabilities(hub, filter, schema).await
         }
@@ -331,6 +388,38 @@ async fn execute(mut cli: Cli) -> Result<()> {
         Command::Hub(command) => {
             let client = hub.access()?.client().await?;
             run(&client, command, json).await
+        }
+    }
+}
+
+impl Command {
+    fn read_only(&self) -> bool {
+        match self {
+            Self::Context(context::ContextCommand::List | context::ContextCommand::Show { .. })
+            | Self::Whoami
+            | Self::Status
+            | Self::Doctor { .. }
+            | Self::Capabilities { .. }
+            | Self::Completions { .. }
+            | Self::Computer(platform::ComputerCommand::Status)
+            | Self::Factory(
+                platform::FactoryCommand::List { .. }
+                | platform::FactoryCommand::Status { .. }
+                | platform::FactoryCommand::Logs { .. },
+            )
+            | Self::Hub(
+                HubCommand::Tools
+                | HubCommand::Resources
+                | HubCommand::Prompts
+                | HubCommand::Skills
+                | HubCommand::Skill { .. }
+                | HubCommand::Read { .. }
+                | HubCommand::Tasks(TasksCommand::Get { .. }),
+            ) => true,
+            Self::Lore(args) => args.read_only(),
+            Self::Installation(args) => args.read_only(),
+            // An arbitrary MCP tool, agent run or operator action can have side effects.
+            _ => false,
         }
     }
 }
@@ -443,6 +532,9 @@ impl HubArgs {
             }
             (None, _) => Url::parse(DEFAULT_HUB_ORIGIN).expect("the internal Hub origin is valid"),
         };
+        if matches!(&authentication, HubAuthentication::StoredGrant { .. }) {
+            automation::set_login_hint(login_command(&hub, &profile));
+        }
         Ok(HubAccess {
             hub,
             connect: self.connect,
@@ -546,7 +638,12 @@ async fn login(hub: &HubArgs, args: LoginArgs) -> Result<()> {
             Ok(Err(error)) if managed => {
                 return Err(error.context(format!("verify the runtime's Hub sign-in at {origin}")));
             }
-            Ok(Err(error)) if !error.is::<SignInUnavailable>() => {
+            Ok(Err(error))
+                if !error.is::<SignInUnavailable>()
+                    && !error
+                        .downcast_ref::<CallError>()
+                        .is_some_and(automation::stored_sign_in_refused) =>
+            {
                 return Err(error);
             }
             Ok(Err(error)) if !interactive => return Err(error),
@@ -794,6 +891,7 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
                 serde_json::from_str(&arguments).context("the arguments must be a JSON object")?;
             let result = client
                 .call_tool(HubToolName::parse(tool.as_str())?, arguments)
+                .on_task(automation::record_task)
                 .timeout(Duration::from_secs(timeout_seconds))
                 .await?;
             let mut value = agent::result_value(&result);
@@ -802,11 +900,22 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
             if let Some(meta) = &result.meta {
                 value["_meta"] = serde_json::to_value(meta)?;
             }
-            print_json(&value)?;
+            if let Some(task) = agent::related_task_id(&result) {
+                automation::record_task(task);
+            }
+            let tasks = automation::observed_tasks();
+            if json && !tasks.is_empty() {
+                value["taskIds"] = serde_json::json!(tasks);
+            }
             if result.is_error == Some(true) {
+                if json {
+                    value["status"] = serde_json::json!(1);
+                    value["error"] = serde_json::json!({"code": "tool_error", "message": "the tool returned an error result", "retryable": false, "nextAction": "Inspect the tool result and operation state before retrying."});
+                }
+                print_json(&value)?;
                 return Err(ReportedError(format!("`{tool}` returned an error result")).into());
             }
-            Ok(())
+            print_json(&value)
         }
         HubCommand::Ask(args) => ask(client, args, json).await,
         HubCommand::Tasks(command) => tasks(client, command, json).await,
@@ -851,7 +960,10 @@ async fn tasks(client: &HubClient, command: TasksCommand, json: bool) -> Result<
                 format!("the Hub refused Task `{task}` with JSON-RPC error {code}: {message}");
             if json {
                 print_json(&serde_json::json!({
-                    "refused": { "code": code, "message": message }
+                    "refused": { "code": code, "message": "the Hub refused this Task" },
+                    "status": 1,
+                    "error": {"code": "task_refused", "message": "the Hub refused this Task", "retryable": false, "nextAction": "Check the Task identifier, selected profile and caller permissions."},
+                    "taskId": task
                 }))?;
                 return Err(ReportedError(error).into());
             }
@@ -889,23 +1001,38 @@ async fn ask(client: &HubClient, args: AskArgs, json: bool) -> Result<()> {
         max_turns: args.max_turns,
         tool_deadline: Duration::from_secs(args.tool_timeout_seconds),
     };
-    let transcript = agent::ask(client, &model, &args.request, limits, |step: &Step| {
-        if !json {
-            println!("→ {} {}", step.tool, step.arguments);
-            let marker = if step.is_error { "✗" } else { "←" };
-            let result = step.result.to_string();
-            let shown: String = result.chars().take(1_200).collect();
-            let more = if result.chars().count() > 1_200 {
-                " …"
-            } else {
-                ""
-            };
-            println!("{marker} {shown}{more}");
-        }
-    })
+    let transcript = agent::ask_with_tasks(
+        client,
+        &model,
+        &args.request,
+        limits,
+        |step: &Step| {
+            if !step.is_error {
+                automation::record_completed_call();
+            }
+            if !json {
+                println!("→ {} {}", step.tool, step.arguments);
+                let marker = if step.is_error { "✗" } else { "←" };
+                let result = step.result.to_string();
+                let shown: String = result.chars().take(1_200).collect();
+                let more = if result.chars().count() > 1_200 {
+                    " …"
+                } else {
+                    ""
+                };
+                println!("{marker} {shown}{more}");
+            }
+        },
+        automation::record_task,
+    )
     .await?;
     if json {
-        return print_json(&transcript);
+        let mut value = serde_json::to_value(&transcript)?;
+        let tasks = automation::observed_tasks();
+        if !tasks.is_empty() {
+            value["taskIds"] = serde_json::json!(tasks);
+        }
+        return print_json(&value);
     }
     match transcript.stop {
         Stop::Answered => println!(

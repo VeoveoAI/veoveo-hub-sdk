@@ -38,7 +38,8 @@ use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::{
-    HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, native_transport, platform, print_json,
+    HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, automation, native_transport, platform,
+    print_json,
 };
 
 #[derive(Args)]
@@ -54,6 +55,30 @@ pub struct LoreArgs {
 }
 
 impl LoreArgs {
+    pub fn native_command(&self) -> bool {
+        !matches!(
+            self.command,
+            LoreCommand::Repositories
+                | LoreCommand::Create { .. }
+                | LoreCommand::Share { .. }
+                | LoreCommand::Activity { .. }
+                | LoreCommand::Access { .. }
+        )
+    }
+
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self.command,
+            LoreCommand::Repositories
+                | LoreCommand::Activity { .. }
+                | LoreCommand::Access { .. }
+                | LoreCommand::Status { .. }
+                | LoreCommand::Diff { .. }
+                | LoreCommand::History { .. }
+                | LoreCommand::Branch(BranchCommand::List { .. })
+        )
+    }
+
     pub fn uses_context(&self) -> bool {
         matches!(
             &self.command,
@@ -236,6 +261,11 @@ struct NativeLogin {
     /// Start a fresh human sign-in. This does not change a Computer's managed owner.
     #[arg(long)]
     reauthenticate: bool,
+    /// Private, noninteractive diagnostic mode used by doctor --all.
+    #[arg(long, hide = true, conflicts_with = "reauthenticate")]
+    diagnostic: bool,
+    #[arg(long, hide = true, requires = "diagnostic")]
+    check_repository: Option<String>,
     /// Maximum time to wait for human approval.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=900))]
     timeout_seconds: u64,
@@ -333,12 +363,28 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
         }
         _ => {}
     }
+    if matches!(&args.command, LoreCommand::Login(login) if login.diagnostic)
+        && hub.bearer_env.is_some()
+        && (hub.profile.as_deref() == Some("computer")
+            || environment("LORE_ACCESS_TOKEN")
+                .is_some_and(|token| token.starts_with("openshell:")))
+    {
+        ensure!(
+            managed_remote().is_some()
+                && environment("LORE_ACCESS_TOKEN").is_some()
+                && environment("LORE_IDENTITY").is_some(),
+            "the Computer's managed native Lore identity or recipient is unavailable"
+        );
+    }
     let connection = match native_connection(hub, &args)? {
         NativePlan::Local(connection) => connection,
         NativePlan::Hub { access, expected } => {
-            return native_transport::run(access, &expected).await;
+            return native_transport::run(access, &expected, hub.json).await;
         }
     };
+    if native_transport::needs_direct_worker()? {
+        return native_transport::run_direct(hub.json).await;
+    }
     if let LoreCommand::Clone {
         source, directory, ..
     } = &mut args.command
@@ -349,9 +395,11 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
         *directory = Some(target.1);
     }
     let json = hub.json;
-    let interactive = hub.allows_interactive_login();
+    let interactive = hub.allows_interactive_login()
+        && !matches!(&args.command, LoreCommand::Login(login) if login.diagnostic);
     let headless = hub.profile.as_deref() == Some("computer");
     let selected_hub = hub.hub.clone();
+    let push = matches!(args.command, LoreCommand::Push { .. });
     let wait = match &args.command {
         LoreCommand::Push {
             wait: Some(seconds),
@@ -372,14 +420,15 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     .await
     .context("the native Lore command did not finish")??;
     if let Some((timeout, client)) = wait {
-        output.check_status(status)?;
-        let receipt = output
-            .receipt()
-            .context("Lore reported no repository and revision to wait for")?;
+        if status != 0 {
+            return output.finish(status, json, true);
+        }
+        let receipt = output.receipt().context("Lore did not acknowledge a final push revision; inspect repository activity before retrying")?;
+        let timeout = automation::Budget::current().remaining(timeout);
         let factory = platform::wait_for_revision(&client, &receipt, timeout).await;
         return output.finish_wait(&receipt, factory, json);
     }
-    output.finish(status, json)
+    output.finish(status, json, push)
 }
 
 #[derive(Default)]
@@ -634,6 +683,30 @@ fn working_tree(cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Inspect only native metadata before a doctor check, so a missing or local-only
+/// working tree is distinguishable from a mismatched or malformed remote.
+pub fn remote_checkout() -> Result<Option<bool>> {
+    let cwd = env::current_dir().context("find the current directory")?;
+    let Some(root) = working_tree(&cwd) else {
+        return Ok(None);
+    };
+    check_virtual(&root)?;
+    let config = lore_revision::repository::load_repository_config(&root)
+        .map_err(|_| anyhow::anyhow!("the native working tree configuration could not be read"))?;
+    if let Some(remote) = config.remote_url.filter(|remote| !remote.is_empty()) {
+        let remote =
+            Url::parse(&remote).context("the working tree names an invalid native Lore remote")?;
+        validate_remote(&remote, matches!(remote.path(), "" | "/"))?;
+        Ok(Some(true))
+    } else {
+        ensure!(
+            native_transport::bound_hub(&root)?.is_none(),
+            "the checkout has a Hub binding but no configured native remote"
+        );
+        Ok(Some(false))
+    }
+}
+
 pub async fn checkout(hub: &HubArgs) -> Result<Option<Checkout>> {
     let cwd = env::current_dir().context("find the current directory")?;
     let Some(root) = working_tree(&cwd) else {
@@ -672,7 +745,7 @@ pub async fn checkout(hub: &HubArgs) -> Result<Option<Checkout>> {
         };
         globals
             .validate()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            .map_err(|_| anyhow::anyhow!("the native Lore arguments are invalid"))?;
         let output = Output::default();
         let status = lore::runtime().block_on(repository::status(
             globals,
@@ -689,7 +762,10 @@ pub async fn checkout(hub: &HubArgs) -> Result<Option<Checkout>> {
             output.callback(true),
         ));
         lore::shutdown();
-        output.check_status(status)?;
+        ensure!(
+            status == 0,
+            "read the native checkout revision failed (Lore status {status})"
+        );
         let checkout = output
             .state
             .lock()
@@ -811,6 +887,7 @@ fn run_native(
         } => Some(cwd.join(directory)),
         _ => None,
     };
+    let diagnostic = matches!(&args.command, LoreCommand::Login(login) if login.diagnostic);
     let target = match &args.command {
         LoreCommand::Login(login) => login
             .remote
@@ -831,6 +908,12 @@ fn run_native(
         .as_deref()
         .is_some_and(|token| token.starts_with("openshell:"));
     let managed = same_managed_authority && access_token.is_some() && owner.is_some();
+    if diagnostic && headless {
+        ensure!(
+            managed && connection.worker.is_none(),
+            "the Computer's managed native Lore identity or recipient is unavailable"
+        );
+    }
     let auth_sensitive = matches!(
         args.command,
         LoreCommand::Login(_) | LoreCommand::Logout { .. }
@@ -866,7 +949,7 @@ fn run_native(
     }
     globals
         .validate()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        .map_err(|_| anyhow::anyhow!("the native Lore arguments are invalid"))?;
     let output = Output::default();
     let events = output.callback(json);
     let result = lore::runtime().block_on(async {
@@ -874,6 +957,18 @@ fn run_native(
         let (verified_issuer, _environment) = match &connection.worker {
             Some(worker) => {
                 let (issuer, environment) = verify_native_issuer(worker, globals.clone()).await?;
+                if diagnostic {
+                    output
+                        .state
+                        .lock()
+                        .expect("Lore output lock poisoned")
+                        .record(
+                            true,
+                            "transport",
+                            &json!({"route": "hub"}),
+                            format_args!("Verified Hub Lore transport"),
+                        );
+                }
                 (Some(issuer), Some(environment))
             }
             None => (None, None),
@@ -893,7 +988,7 @@ fn run_native(
                     globals.identity = Default::default();
                 }
                 let mode = SignInMode {
-                    interactive,
+                    interactive: interactive && !login.diagnostic,
                     headless: headless || opaque_reference,
                     json,
                     verified_issuer,
@@ -996,7 +1091,22 @@ fn run_native(
         })
     });
     lore::shutdown();
-    let status = result?;
+    let status = match result {
+        Ok(status) => status,
+        Err(error) if diagnostic && json => {
+            let mut document = automation::document(&error, true);
+            document["events"] = json!(
+                output
+                    .state
+                    .lock()
+                    .expect("Lore output lock poisoned")
+                    .events
+            );
+            print_json(&document)?;
+            return Err(crate::CommandExit(1).into());
+        }
+        Err(error) => return Err(error),
+    };
     if status == 0
         && let Some((worker, directory)) = connection.worker.zip(bound_destination)
     {
@@ -1137,12 +1247,38 @@ async fn run_login(
             })
         };
         if let Some((identity, managed)) = identity {
-            native_transport::phase(
+            let visibility = native_transport::phase(
                 deadline,
                 "native Lore sign-in verification (repository listing)",
-                verify_native_session(globals.clone(), remote),
+                verify_native_session(globals.clone(), remote, args.check_repository.as_deref()),
             )
             .await?;
+            if args.diagnostic {
+                let mut state = output.state.lock().expect("Lore output lock poisoned");
+                if mode.verified_issuer.is_none() {
+                    state.record(
+                        true,
+                        "transport",
+                        &json!({"route": if managed { "managed" } else { "loopback" }}),
+                        format_args!("Verified native Lore transport"),
+                    );
+                }
+                state.record(
+                    true,
+                    "identity",
+                    &json!({"managed": managed}),
+                    format_args!("Verified native identity"),
+                );
+                if let Some(matches) = visibility {
+                    state.record(
+                        true,
+                        "repositoryAccess",
+                        &json!({"matches": matches}),
+                        format_args!("Checked native repository visibility"),
+                    );
+                }
+                return Ok(0);
+            }
             let label = if managed { " (managed)" } else { "" };
             output
                 .state
@@ -1181,20 +1317,42 @@ async fn run_login(
     .context("timed out signing in to native Lore")
 }
 
-async fn verify_native_session(globals: LoreGlobalArgs, remote: &Url) -> Result<()> {
+async fn verify_native_session(
+    globals: LoreGlobalArgs,
+    remote: &Url,
+    target: Option<&str>,
+) -> Result<Option<usize>> {
+    let matches = Arc::new(Mutex::new(0_usize));
+    let callback: LoreEventCallback = target.map(|target| {
+        let target = target.to_owned();
+        let is_id = target.len() == 32 && target.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let matches = Arc::clone(&matches);
+        let callback: Box<dyn Fn(&LoreEvent) + Send + Sync> = Box::new(move |event: &LoreEvent| {
+            if let LoreEvent::RepositoryListEntry(data) = event
+                && if is_id {
+                    data.id.to_string().eq_ignore_ascii_case(&target)
+                } else {
+                    data.name.as_str() == target
+                }
+            {
+                *matches.lock().expect("Lore diagnostic lock poisoned") += 1;
+            }
+        });
+        callback
+    });
     let status = repository::list(
         globals,
         LoreRepositoryListArgs {
             url: remote.as_str().into(),
         },
-        None,
+        callback,
     )
     .await;
     ensure!(
         status == 0,
         "native Lore sign-in verification failed during repository listing (Lore status {status}); retry or check the Hub with veoveo doctor"
     );
-    Ok(())
+    Ok(target.map(|_| *matches.lock().expect("Lore diagnostic lock poisoned")))
 }
 
 async fn stored_identity(
@@ -1468,7 +1626,30 @@ struct OutputState {
     events: Vec<Value>,
     message: Option<String>,
     checkout: Option<Checkout>,
-    pushed: Option<(String, PushReceipt)>,
+    push: Option<PushObservation>,
+}
+
+struct PushObservation {
+    repository: String,
+    branch_id: String,
+    branch: String,
+    acknowledged_revision: Option<String>,
+}
+
+impl PushObservation {
+    fn acknowledge(&mut self, repository: &str, branch_id: &str, revision: String) {
+        if self.repository == repository && self.branch_id == branch_id {
+            self.acknowledged_revision = Some(revision);
+        }
+    }
+
+    fn receipt(&self) -> Option<PushReceipt> {
+        Some(PushReceipt {
+            repository: self.repository.clone(),
+            branch: self.branch.clone(),
+            revision: self.acknowledged_revision.clone()?,
+        })
+    }
 }
 
 impl Output {
@@ -1607,14 +1788,28 @@ impl Output {
                 LoreEvent::BranchPush(data) => {
                     if data.flag_link == 0 && data.flag_layer == 0 && !data.local_revision.is_zero()
                     {
-                        state.pushed = Some((
-                            data.branch.to_string(),
-                            PushReceipt {
-                                repository: data.repository.to_string(),
+                        let repository = data.repository.to_string();
+                        let branch_id = data.branch.to_string();
+                        if state.push.as_ref().is_none_or(|push| {
+                            push.repository != repository || push.branch_id != branch_id
+                        }) {
+                            state.push = Some(PushObservation {
+                                repository: repository.clone(),
+                                branch_id: branch_id.clone(),
                                 branch: data.branch_name.to_string(),
-                                revision: data.local_revision.to_string(),
-                            },
-                        ));
+                                acknowledged_revision: None,
+                            });
+                        }
+                        if data.flag_already_pushed != 0
+                            && data.local_revision == data.remote_revision
+                            && let Some(push) = &mut state.push
+                        {
+                            push.acknowledge(
+                                &repository,
+                                &branch_id,
+                                data.remote_revision.to_string(),
+                            );
+                        }
                     }
                     // Show identifiers from this event, but leave the remote address off output.
                     let result = json!({
@@ -1631,12 +1826,26 @@ impl Output {
                         format_args!("{}  {}", data.branch_name.as_str(), data.local_revision),
                     );
                 }
-                LoreEvent::BranchPushRevisionPushEnd(data) => {
-                    if let Some((branch_id, receipt)) = &mut state.pushed
-                        && *branch_id == data.branch.to_string()
-                        && receipt.repository == data.repository.to_string()
+                LoreEvent::BranchPushBranchCreateEnd(data) => {
+                    if !data.remote_revision.is_zero()
+                        && let Some(push) = &mut state.push
                     {
-                        receipt.revision = data.new_remote_revision.to_string();
+                        push.acknowledge(
+                            &data.repository.to_string(),
+                            &data.branch.to_string(),
+                            data.remote_revision.to_string(),
+                        );
+                    }
+                }
+                LoreEvent::BranchPushRevisionPushEnd(data) => {
+                    if !data.new_remote_revision.is_zero()
+                        && let Some(push) = &mut state.push
+                    {
+                        push.acknowledge(
+                            &data.repository.to_string(),
+                            &data.branch.to_string(),
+                            data.new_remote_revision.to_string(),
+                        );
                     }
                 }
                 _ => {}
@@ -1660,44 +1869,90 @@ impl Output {
         self.state
             .lock()
             .expect("Lore output lock poisoned")
-            .pushed
+            .push
             .as_ref()
-            .map(|(_, receipt)| receipt.clone())
+            .and_then(PushObservation::receipt)
     }
 
-    fn finish(self, status: i32, json: bool) -> Result<()> {
-        self.check_status(status)?;
-        if json {
-            print_json(
-                &json!({ "status": status, "events": self.state.lock().expect("Lore output lock poisoned").events }),
-            )?;
+    fn finish(self, status: i32, json: bool, push: bool) -> Result<()> {
+        let receipt = self.receipt();
+        if !json {
+            if let Some(receipt) = &receipt {
+                println!(
+                    "{} {} {}",
+                    receipt.repository, receipt.branch, receipt.revision
+                );
+            }
+            self.check_status(status)?;
+            ensure!(
+                !push || receipt.is_some(),
+                "Lore did not acknowledge a final push revision; inspect repository activity before retrying"
+            );
+            return Ok(());
         }
-        Ok(())
+        let state = self.state.lock().expect("Lore output lock poisoned");
+        let mut result = json!({"status": 0, "events": state.events});
+        if status == 0 && (!push || receipt.is_some()) {
+            if let Some(receipt) = receipt {
+                result["push"] = json!(receipt);
+            }
+            return print_json(&result);
+        }
+        result["status"] = json!(1);
+        result["error"] = json!({"code": "command_failed", "message": if status == 0 { "Lore did not acknowledge a final push revision".into() } else { format!("native Lore command failed (Lore status {status})") }, "retryable": false, "nextAction": "Inspect the working tree, repository activity and native sign-in before retrying."});
+        if push {
+            result["error"]["outcome"] = json!("unknown");
+            if let Some(receipt) = receipt {
+                result["partialPush"] = json!(receipt);
+            }
+        }
+        print_json(&result)?;
+        Err(crate::CommandExit(1).into())
+    }
+
+    fn wait_document(&self, push: &PushReceipt, factory: Result<Value>) -> Value {
+        let state = self.state.lock().expect("Lore output lock poisoned");
+        match factory {
+            Ok(instance) => {
+                json!({"status": 0, "events": state.events, "push": push, "factory": instance})
+            }
+            Err(error) => {
+                let error_detail = automation::error_value(&error, true);
+                let message = format!(
+                    "pushed {} on {} in {}; {}",
+                    push.revision,
+                    push.branch,
+                    push.repository,
+                    error_detail["message"]
+                        .as_str()
+                        .unwrap_or("Factory wait failed")
+                );
+                json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": message, "retryable": false, "nextAction": "The push succeeded. Inspect Factory status for the acknowledged branch and revision; do not push again merely to resume waiting.", "outcome": "push_completed"}})
+            }
+        }
     }
 
     fn finish_wait(self, push: &PushReceipt, factory: Result<Value>, json: bool) -> Result<()> {
-        let state = self.state.lock().expect("Lore output lock poisoned");
+        if json {
+            let document = self.wait_document(push, factory);
+            print_json(&document)?;
+            return if document["status"] == 0 {
+                Ok(())
+            } else {
+                Err(crate::CommandExit(1).into())
+            };
+        }
         match factory {
-            Ok(instance) if json => print_json(
-                &json!({"status": 0, "events": state.events, "push": push, "factory": instance}),
-            ),
             Ok(_) => {
                 println!("Factory is serving {} on {}", push.revision, push.branch);
                 Ok(())
             }
-            Err(error) => {
-                let message = format!(
-                    "pushed {} on {} in {}; {error}",
-                    push.revision, push.branch, push.repository
-                );
-                if json {
-                    print_json(
-                        &json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": message}}),
-                    )?;
-                    return Err(crate::CommandExit(1).into());
-                }
-                bail!("{message}");
-            }
+            Err(error) => bail!(
+                "pushed {} on {} in {}; {error}",
+                push.revision,
+                push.branch,
+                push.repository
+            ),
         }
     }
 }
@@ -1803,6 +2058,43 @@ mod tests {
             assert!(diagnostic.contains(expected), "{diagnostic}");
             assert!(!diagnostic.contains(".test"), "{diagnostic}");
         }
+    }
+
+    #[test]
+    fn push_receipt_requires_acknowledgment_from_the_same_native_branch() {
+        let mut observation = PushObservation {
+            repository: "repo".into(),
+            branch_id: "branch-id".into(),
+            branch: "main".into(),
+            acknowledged_revision: None,
+        };
+        assert!(observation.receipt().is_none());
+        observation.acknowledge("linked", "branch-id", "other-revision".into());
+        observation.acknowledge("repo", "other-branch", "other-revision".into());
+        assert!(observation.receipt().is_none());
+        observation.acknowledge("repo", "branch-id", "actual-revision".into());
+        assert_eq!(observation.receipt().unwrap().revision, "actual-revision");
+        observation.acknowledge("repo", "branch-id", "last-revision".into());
+        assert_eq!(observation.receipt().unwrap().revision, "last-revision");
+    }
+
+    #[tokio::test]
+    async fn an_expired_factory_wait_budget_keeps_the_acknowledged_native_push() {
+        let output = Output::default();
+        let push = PushReceipt {
+            repository: "fixture-repository".into(),
+            branch: "main".into(),
+            revision: "acknowledged-revision".into(),
+        };
+        let factory = tokio::time::timeout(Duration::ZERO, std::future::pending::<Value>())
+            .await
+            .map_err(anyhow::Error::from);
+        let document = output.wait_document(&push, factory);
+        assert_eq!(document["status"], 1);
+        assert_eq!(document["error"]["code"], "factory_wait_failed");
+        assert_eq!(document["error"]["outcome"], "push_completed");
+        assert_eq!(document["error"]["retryable"], false);
+        assert_eq!(document["push"], json!(push));
     }
 
     #[test]

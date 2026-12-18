@@ -116,11 +116,13 @@ pub use subscriptions::{
     accepted_task_subscription_filter, listen_resources, receive_resource_list_change,
     receive_resource_update, send_resource_update,
 };
+/// The standard MCP related-Task metadata member, shared by callers and providers.
+pub const RELATED_TASK_META_KEY: &str = "io.modelcontextprotocol/related-task";
 #[cfg(feature = "server")]
 pub use tasks::{
     HUB_TASK_RESOURCE_TEMPLATE, HubTaskStatus, HubTaskStatusDocument, HubTaskStatusKind,
-    RELATED_TASK_META_KEY, hub_task_resource_uri, notify_progress, now_utc,
-    parse_hub_task_resource_uri, related_task_meta, set_related_task_meta,
+    hub_task_resource_uri, notify_progress, now_utc, parse_hub_task_resource_uri,
+    related_task_meta, set_related_task_meta,
 };
 #[cfg(feature = "server")]
 pub use telemetry::{TelemetryGuard, init_server_telemetry};

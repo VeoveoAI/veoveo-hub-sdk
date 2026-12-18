@@ -130,7 +130,7 @@ pub async fn sign_in_on(
             .map_err(|failure| match failure {
                 TokenFailure::Refused(refusal) => anyhow!(
                     "the Hub refused the sign-in's code: {}",
-                    oauth::refusal_text(&refusal)
+                    oauth::refusal_code(&refusal)
                 ),
                 other => anyhow!("the sign-in's code was not exchanged: {other}"),
             })?;
@@ -239,10 +239,7 @@ fn loopback_address(redirect: &Url) -> Result<SocketAddr> {
 /// The authorization response that reaches `path` with this sign-in's `state`.
 enum Outcome {
     Code(String),
-    Refused {
-        error: String,
-        description: Option<String>,
-    },
+    Refused(&'static str),
 }
 
 /// Answers each connection to the listener until one carries this sign-in's response.
@@ -266,10 +263,7 @@ async fn callback(listener: &TcpListener, path: &str, state: &str) -> Result<Str
             Some(outcome) = received.recv() => {
                 return match outcome {
                     Outcome::Code(code) => Ok(code),
-                    Outcome::Refused { error, description } => Err(anyhow!(
-                        "the Hub did not sign you in: {error}{}",
-                        description.map(|text| format!(" ({text})")).unwrap_or_default()
-                    )),
+                    Outcome::Refused(error) => Err(anyhow!("the Hub did not sign you in: {error}")),
                 };
             }
         }
@@ -316,10 +310,21 @@ async fn answer(mut stream: TcpStream, path: &str, state: &str) -> Option<Outcom
     }
     if let Some(error) = single("error") {
         respond(&mut stream, "200 OK", REFUSED_PAGE).await;
-        return Some(Outcome::Refused {
-            error: oauth::printable(error),
-            description: single("error_description").map(oauth::printable),
-        });
+        let error = match error {
+            "access_denied" => "access_denied",
+            "invalid_request" => "invalid_request",
+            "unauthorized_client" => "unauthorized_client",
+            "unsupported_response_type" => "unsupported_response_type",
+            "invalid_scope" => "invalid_scope",
+            "server_error" => "server_error",
+            "temporarily_unavailable" => "temporarily_unavailable",
+            "interaction_required" => "interaction_required",
+            "login_required" => "login_required",
+            "consent_required" => "consent_required",
+            "account_selection_required" => "account_selection_required",
+            _ => "authorization_error",
+        };
+        return Some(Outcome::Refused(error));
     }
     match single("code") {
         Some(code) => {
@@ -328,10 +333,7 @@ async fn answer(mut stream: TcpStream, path: &str, state: &str) -> Option<Outcom
         }
         None => {
             respond(&mut stream, "400 Bad Request", REFUSED_PAGE).await;
-            Some(Outcome::Refused {
-                error: "invalid_request".into(),
-                description: Some("the redirect carried no code".into()),
-            })
+            Some(Outcome::Refused("invalid_request"))
         }
     }
 }

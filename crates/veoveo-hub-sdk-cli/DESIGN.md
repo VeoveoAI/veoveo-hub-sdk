@@ -224,6 +224,8 @@ check uses the same approved route and credential reuse as `lore login` and an a
 native repository listing. It always runs without interaction, never changes the
 working tree, starts an approval flow or tries an alternate recipient, and reports
 only diagnostic metadata rather than identities, credentials or repository contents.
+This also disables platform credential-approval UI during the local checkout check,
+even when invoked with `--interactive` from a terminal.
 
 `--timeout <seconds>` (also `VEOVEO_CLI_TIMEOUT`) caps the invocation's work,
 including connection setup, discovery, and waiting. Existing narrower command
@@ -237,7 +239,12 @@ unknown effect say that the outcome is unknown and require reconciliation before
 retry. Acknowledged Task identifiers and native push receipts are retained where
 available. The CLI does not manufacture a receipt from the intended revision.
 Factory waiting respects both its specific limit and the remaining invocation
-budget, and reports the successful push receipt even if waiting fails.
+budget, and reports the successful push receipt even if waiting fails. A worker
+that has already written its complete JSON document before interruption retains
+that result; a stopped worker with no complete document produces an uncertain
+outcome. Task IDs observed before a result are also included in successful or
+failed `call` and `ask` JSON when present. Human and machine error reports give
+safe OAuth codes and model HTTP status, without the provider's error body.
 
 Machine-readable failures produce one JSON document, with the existing status and
 error code, an actionable message/next action and retryability when applicable.

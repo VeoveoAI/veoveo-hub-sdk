@@ -78,6 +78,10 @@ const REPOSITORY_ACCESS: &str =
     "Check veoveo lore repositories and the repository's access with the owner.";
 
 pub async fn all(hub: &mut HubArgs, explicit_repository: Option<String>) -> Result<()> {
+    // Even a terminal caller or an explicit --interactive must not cause a
+    // credential dialog during a read-only diagnostic.
+    hub.interactive = false;
+    hub.non_interactive = true;
     let mut checks = Vec::new();
     let started = Instant::now();
     let access = hub.apply_context().and_then(|()| hub.access());

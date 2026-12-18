@@ -305,6 +305,13 @@ async fn main_async() -> ExitCode {
         .scope(async move {
             let result = match veoveo_hub_sdk::tls::install() {
                 Ok(())
+                    if budget
+                        .deadline()
+                        .is_some_and(|deadline| deadline <= tokio::time::Instant::now()) =>
+                {
+                    Err(automation::DeadlineExceeded.into())
+                }
+                Ok(())
                     if native_worker
                         || diagnostic
                         || matches!(&cli.command, Command::Installation(_)) =>
@@ -893,6 +900,13 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
             if let Some(meta) = &result.meta {
                 value["_meta"] = serde_json::to_value(meta)?;
             }
+            if let Some(task) = agent::related_task_id(&result) {
+                automation::record_task(task);
+            }
+            let tasks = automation::observed_tasks();
+            if json && !tasks.is_empty() {
+                value["taskIds"] = serde_json::json!(tasks);
+            }
             if result.is_error == Some(true) {
                 if json {
                     value["status"] = serde_json::json!(1);
@@ -1013,7 +1027,12 @@ async fn ask(client: &HubClient, args: AskArgs, json: bool) -> Result<()> {
     )
     .await?;
     if json {
-        return print_json(&transcript);
+        let mut value = serde_json::to_value(&transcript)?;
+        let tasks = automation::observed_tasks();
+        if !tasks.is_empty() {
+            value["taskIds"] = serde_json::json!(tasks);
+        }
+        return print_json(&value);
     }
     match transcript.stop {
         Stop::Answered => println!(

@@ -249,7 +249,7 @@ fn delegated_plan_preserves_distinct_typed_outcomes_and_rejects_raw_output() {
             ),
         )
         .unwrap();
-        fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let result = answer(run(), exit);
         assert_eq!(result["outcome"], outcome);
         assert_eq!(result["installerExit"], exit);
@@ -293,7 +293,7 @@ fn preflight_rejects_an_incomplete_success_and_preserves_safe_failure_measuremen
         format!("#!/bin/sh\nprintf '%s' '{}'\n", report),
     )
     .unwrap();
-    fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let result = answer(run(), 1);
     assert_eq!(result["error"]["code"], "command_failed");
     let report = serde_json::json!({"action":"preflight", "status":1, "outcome":"failed", "checks":[{"name":"node_filesystem", "code":"insufficient_capacity", "elapsedMs":3, "node":1, "availableBytes":1024, "requiredBytes":2048, "peakBytes":256}]});
@@ -316,4 +316,48 @@ fn timeout_argument_has_a_bounded_range_and_machine_readable_usage() {
         assert_eq!(result["error"]["code"], "usage_error");
         assert_eq!(result["error"]["retryable"], false);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_timed_out_installer_child_is_reaped_and_reports_an_unknown_write_outcome() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TempDir::new().unwrap();
+    let executable = home.path().join("installer-fixture");
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '%s' $$ > child.pid\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let started = std::time::Instant::now();
+    let result = answer(
+        cli(
+            &home,
+            &[
+                "--json",
+                "--timeout",
+                "3",
+                "installation",
+                "apply",
+                "--private",
+                ".",
+                "--installer",
+                executable.to_str().unwrap(),
+            ],
+        ),
+        1,
+    );
+    assert_eq!(result["error"]["code"], "timeout");
+    assert_eq!(result["error"]["outcome"], "unknown");
+    assert_eq!(result["error"]["retryable"], false);
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    let pid = fs::read_to_string(home.path().join("child.pid")).unwrap();
+    assert!(pid.parse::<u32>().is_ok());
+    let status = Command::new("/bin/kill")
+        .args(["-0", &pid])
+        .output()
+        .unwrap()
+        .status;
+    assert!(!status.success(), "the installer fixture remained alive");
 }

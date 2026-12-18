@@ -29,13 +29,28 @@ const OWN_TASK: &str = "own-task";
 struct OneTask {
     cancellations: Arc<AtomicUsize>,
     slow_calls: Arc<AtomicUsize>,
+    terminal_result: Arc<AtomicUsize>,
 }
 
 impl OneTask {
     fn status(&self) -> DetailedTask {
         let cancelled = self.cancellations.load(Ordering::SeqCst) > 0;
+        let terminal = self.terminal_result.load(Ordering::SeqCst);
         let (status, payload) = if cancelled {
             (TaskStatus::Cancelled, TaskPayload::Cancelled)
+        } else if terminal > 0 {
+            let mut result = CallToolResult::success(vec![ContentBlock::text("fixture completed")]);
+            result.is_error = Some(terminal == 2);
+            (
+                TaskStatus::Completed,
+                TaskPayload::Completed {
+                    result: serde_json::to_value(result)
+                        .unwrap()
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+            )
         } else {
             (TaskStatus::Working, TaskPayload::Working)
         };
@@ -67,6 +82,13 @@ impl ServerHandler for OneTask {
     ) -> Result<CallToolResponse, ErrorData> {
         if request.name == "probe__slow" {
             self.slow_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(CreateTaskResult::new(self.status().task).into());
+        }
+        if request.name == "probe__done" || request.name == "probe__done_error" {
+            self.terminal_result.store(
+                if request.name == "probe__done" { 1 } else { 2 },
+                Ordering::SeqCst,
+            );
             return Ok(CreateTaskResult::new(self.status().task).into());
         }
         let mut result = CallToolResult::success(vec![ContentBlock::text("written")]);
@@ -184,6 +206,7 @@ async fn a_computer_follows_the_task_a_write_names_and_an_unknown_one_is_refused
         .as_str()
         .unwrap_or_else(|| panic!("the call printed no related Task: {written}"));
     assert_eq!(task, OWN_TASK);
+    assert_eq!(written["taskIds"], json!([OWN_TASK]));
 
     // The caller's own Task: its status, then its cancellation and the status after.
     let (ok, read) = cli(&origin, &["--json", "tasks", "get", task]).await;
@@ -229,4 +252,19 @@ async fn timeout_retains_an_acknowledged_task_without_repeating_or_cancelling_th
     let (ok, current) = cli(&origin, &["--json", "tasks", "get", OWN_TASK]).await;
     assert!(ok);
     assert_eq!(current["status"], "working");
+}
+
+#[tokio::test]
+async fn task_ids_are_retained_in_successful_and_error_tool_results() {
+    veoveo_hub_sdk::tls::install().unwrap();
+    let origin = hub(OneTask::default()).await;
+    for (tool, success) in [("probe__done", true), ("probe__done_error", false)] {
+        let (ok, result) = cli(&origin, &["--json", "--timeout", "5", "call", tool]).await;
+        assert_eq!(ok, success, "{result}");
+        assert_eq!(result["taskIds"], json!([OWN_TASK]), "{result}");
+        assert_eq!(result["isError"], !success);
+        if !success {
+            assert_eq!(result["error"]["code"], "tool_error");
+        }
+    }
 }

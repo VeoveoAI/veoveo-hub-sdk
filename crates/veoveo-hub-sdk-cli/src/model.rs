@@ -145,8 +145,7 @@ impl ChatModel {
         };
         let status = response.status();
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
-            bail!("the model endpoint answered {status} after {attempt} attempts: {detail}");
+            bail!("the model endpoint answered {status} after {attempt} attempts");
         }
         let mut answer: CompletionResponse = response.json().await?;
         if answer.choices.is_empty() {
@@ -158,5 +157,40 @@ impl ChatModel {
             finish_reason: choice.finish_reason,
             usage: answer.usage,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, routing::post};
+
+    #[tokio::test]
+    async fn a_provider_failure_keeps_http_status_and_withholds_the_body() {
+        veoveo_hub_sdk::tls::install().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async { (StatusCode::FORBIDDEN, "fixture-private-provider-body") }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let model = ChatModel {
+            base,
+            model: "fixture".into(),
+            token: "synthetic".into(),
+            max_tokens: 32,
+            http: reqwest::Client::new(),
+        };
+        let error = model
+            .complete(&[Message::user("fixture")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("403"));
+        assert!(!error.contains("fixture-private-provider-body"));
+        server.abort();
     }
 }

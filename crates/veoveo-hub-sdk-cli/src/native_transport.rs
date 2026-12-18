@@ -379,15 +379,22 @@ pub async fn run(access: HubAccess, expected: &[Url], json: bool) -> Result<()> 
             () = &mut interrupted => {
                 let _ = child.kill().await;
                 forwards.shutdown().await;
-                return Err(CommandExit(130).into());
+                return stopped_worker(output, true);
             }
             () = worker_deadline() => {
                 let _ = child.kill().await;
                 forwards.shutdown().await;
-                return Err(DeadlineExceeded.into());
+                return stopped_worker(output, false);
             }
             accepted = listener.accept(), if forwards.len() < MAX_CONNECTIONS => {
-                let local = accepted.context("accept the private native Lore connection")?;
+                let local = match accepted {
+                    Ok(local) => local,
+                    Err(error) => {
+                        let _ = child.kill().await;
+                        forwards.shutdown().await;
+                        return Err(error).context("accept the private native Lore connection");
+                    }
+                };
                 let initial = first.take();
                 let request = tunnel.clone();
                 forwards.spawn(async move {
@@ -432,17 +439,20 @@ pub async fn run_direct(json: bool) -> Result<()> {
         status = child.wait() => status.context("wait for Veoveo's native Lore worker")?,
         () = interrupted() => {
             let _ = child.kill().await;
-            return Err(CommandExit(130).into());
+            return stopped_worker(output, true);
         }
         () = worker_deadline() => {
             let _ = child.kill().await;
-            return Err(DeadlineExceeded.into());
+            return stopped_worker(output, false);
         }
     };
     worker_result(status, output)
 }
 
 fn worker_command(json: bool) -> Result<(tokio::process::Command, Option<fs::File>)> {
+    if Budget::current().remaining(Duration::from_secs(1)) <= Duration::from_millis(500) {
+        return Err(DeadlineExceeded.into());
+    }
     let mut command = tokio::process::Command::new(env::current_exe()?);
     command.args(env::args_os().skip(1)).kill_on_drop(true);
     if let Some(deadline) = Budget::current().child_deadline() {
@@ -467,12 +477,43 @@ async fn worker_deadline() {
     }
 }
 
+fn read_worker_document(mut output: fs::File) -> Result<serde_json::Value> {
+    output.rewind()?;
+    serde_json::from_reader(io::BufReader::new(output))
+        .context("the native Lore worker ended without a complete JSON result; inspect the operation state before retrying")
+}
+
+fn stopped_worker(output: Option<fs::File>, interrupted: bool) -> Result<()> {
+    let json = output.is_some();
+    // If the child's complete result was written before the supervisor stopped it,
+    // keep the acknowledged outcome, particularly a push whose Factory wait ended.
+    if let Some(output) = output
+        && let Ok(document) = read_worker_document(output)
+        && let Some(status) = document["status"]
+            .as_u64()
+            .and_then(|status| u8::try_from(status).ok())
+    {
+        print_json(&document)?;
+        return if status == 0 {
+            Ok(())
+        } else {
+            Err(CommandExit(status).into())
+        };
+    }
+    if interrupted {
+        if json {
+            print_json(
+                &serde_json::json!({"status":130,"error":{"code":"interrupted","message":"the native worker was interrupted; the operation outcome may be unknown","retryable":false,"outcome":"unknown","nextAction":"Inspect the repository state before retrying."}}),
+            )?;
+        }
+        return Err(CommandExit(130).into());
+    }
+    Err(DeadlineExceeded.into())
+}
+
 fn worker_result(status: ExitStatus, output: Option<fs::File>) -> Result<()> {
-    if let Some(mut output) = output {
-        output.rewind()?;
-        let value: serde_json::Value = serde_json::from_reader(io::BufReader::new(output))
-            .context("the native Lore worker ended without a complete JSON result; inspect the operation state before retrying")?;
-        print_json(&value)?;
+    if let Some(output) = output {
+        print_json(&read_worker_document(output)?)?;
     }
     if !status.success() {
         let exit = status

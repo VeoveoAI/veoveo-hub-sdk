@@ -299,7 +299,10 @@ async fn authorize(State(shared): State<Arc<Shared>>, Query(query): Query<Pairs>
     }
     let mut redirect = Url::parse(&config.redirect_uri).unwrap();
     if let Some(error) = config.authorize_error {
-        redirect.query_pairs_mut().append_pair("error", error);
+        redirect
+            .query_pairs_mut()
+            .append_pair("error", error)
+            .append_pair("error_description", "fixture-private-oauth-error");
     } else {
         ledger.codes_issued += 1;
         let code = format!("code-{}", ledger.codes_issued);
@@ -686,6 +689,7 @@ async fn a_refused_sign_in_reports_the_hubs_error() {
     assert_eq!(status, StatusCode::OK);
     let error = signed_in.unwrap_err().to_string();
     assert!(error.contains("access_denied"), "{error}");
+    assert!(!error.contains("fixture-private-oauth-error"));
     assert!(fake.ledger().code_exchanges.is_empty());
     assert!(grants.load(&fake.base, &profile()).unwrap().is_none());
 }

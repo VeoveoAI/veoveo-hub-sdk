@@ -745,7 +745,7 @@ pub async fn checkout(hub: &HubArgs) -> Result<Option<Checkout>> {
         };
         globals
             .validate()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            .map_err(|_| anyhow::anyhow!("the native Lore arguments are invalid"))?;
         let output = Output::default();
         let status = lore::runtime().block_on(repository::status(
             globals,
@@ -949,7 +949,7 @@ fn run_native(
     }
     globals
         .validate()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        .map_err(|_| anyhow::anyhow!("the native Lore arguments are invalid"))?;
     let output = Output::default();
     let events = output.callback(json);
     let result = lore::runtime().block_on(async {
@@ -1910,39 +1910,49 @@ impl Output {
         Err(crate::CommandExit(1).into())
     }
 
-    fn finish_wait(self, push: &PushReceipt, factory: Result<Value>, json: bool) -> Result<()> {
+    fn wait_document(&self, push: &PushReceipt, factory: Result<Value>) -> Value {
         let state = self.state.lock().expect("Lore output lock poisoned");
         match factory {
-            Ok(instance) if json => print_json(
-                &json!({"status": 0, "events": state.events, "push": push, "factory": instance}),
-            ),
+            Ok(instance) => {
+                json!({"status": 0, "events": state.events, "push": push, "factory": instance})
+            }
+            Err(error) => {
+                let error_detail = automation::error_value(&error, true);
+                let message = format!(
+                    "pushed {} on {} in {}; {}",
+                    push.revision,
+                    push.branch,
+                    push.repository,
+                    error_detail["message"]
+                        .as_str()
+                        .unwrap_or("Factory wait failed")
+                );
+                json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": message, "retryable": false, "nextAction": "The push succeeded. Inspect Factory status for the acknowledged branch and revision; do not push again merely to resume waiting.", "outcome": "push_completed"}})
+            }
+        }
+    }
+
+    fn finish_wait(self, push: &PushReceipt, factory: Result<Value>, json: bool) -> Result<()> {
+        if json {
+            let document = self.wait_document(push, factory);
+            print_json(&document)?;
+            return if document["status"] == 0 {
+                Ok(())
+            } else {
+                Err(crate::CommandExit(1).into())
+            };
+        }
+        match factory {
             Ok(_) => {
                 println!("Factory is serving {} on {}", push.revision, push.branch);
                 Ok(())
             }
-            Err(error) => {
-                let message = format!(
-                    "pushed {} on {} in {}; {error}",
-                    push.revision, push.branch, push.repository
-                );
-                if json {
-                    let error_detail = automation::error_value(&error, true);
-                    let safe_message = format!(
-                        "pushed {} on {} in {}; {}",
-                        push.revision,
-                        push.branch,
-                        push.repository,
-                        error_detail["message"]
-                            .as_str()
-                            .unwrap_or("Factory wait failed")
-                    );
-                    print_json(
-                        &json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": safe_message, "retryable": false, "nextAction": "The push succeeded. Inspect Factory status for the acknowledged branch and revision; do not push again merely to resume waiting.", "outcome": "push_completed"}}),
-                    )?;
-                    return Err(crate::CommandExit(1).into());
-                }
-                bail!("{message}");
-            }
+            Err(error) => bail!(
+                "pushed {} on {} in {}; {error}",
+                push.revision,
+                push.branch,
+                push.repository
+            ),
         }
     }
 }
@@ -2066,6 +2076,25 @@ mod tests {
         assert_eq!(observation.receipt().unwrap().revision, "actual-revision");
         observation.acknowledge("repo", "branch-id", "last-revision".into());
         assert_eq!(observation.receipt().unwrap().revision, "last-revision");
+    }
+
+    #[tokio::test]
+    async fn an_expired_factory_wait_budget_keeps_the_acknowledged_native_push() {
+        let output = Output::default();
+        let push = PushReceipt {
+            repository: "fixture-repository".into(),
+            branch: "main".into(),
+            revision: "acknowledged-revision".into(),
+        };
+        let factory = tokio::time::timeout(Duration::ZERO, std::future::pending::<Value>())
+            .await
+            .map_err(anyhow::Error::from);
+        let document = output.wait_document(&push, factory);
+        assert_eq!(document["status"], 1);
+        assert_eq!(document["error"]["code"], "factory_wait_failed");
+        assert_eq!(document["error"]["outcome"], "push_completed");
+        assert_eq!(document["error"]["retryable"], false);
+        assert_eq!(document["push"], json!(push));
     }
 
     #[test]

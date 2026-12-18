@@ -125,10 +125,12 @@ veoveo --json factory list
 uses the same native Lore sign-in and transport as ordinary repository commands,
 checks the applicable remote repository, and reports failed or skipped checks with
 elapsed time and suggested actions. It never requests a new human approval.
-`--timeout <seconds>` (or `VEOVEO_CLI_TIMEOUT`) bounds an invocation; narrower
-command limits still apply. On a timed-out write, inspect its Task or repository
+`--timeout <seconds>` (or `VEOVEO_CLI_TIMEOUT`) accepts 1 through 86400 seconds.
+The default for `doctor --all` is 90 seconds. Other unattended commands get
+10 minutes, or one hour for native Lore work. Individual operations can have
+shorter limits. On a timed-out write, inspect its Task or repository
 state before retrying. A native push reports an acknowledged `push` receipt in
-JSON; a Factory wait failure retains that receipt. A partially acknowledged push
+JSON. A Factory wait failure retains that receipt. A partially acknowledged push
 reports `partialPush` on failure.
 
 Redirected input or output and `--json` default to noninteractive. An agent can
@@ -145,8 +147,10 @@ for signing release builds.
 Generate a shell completion script with `veoveo completions zsh`, `veoveo
 completions bash`, `veoveo completions fish`, or `veoveo completions powershell`.
 
-Installation operators can inspect desired pins offline and use their existing
-installer to compare them with live state.
+Installation operators can inspect desired pins offline. For live checks use the
+[installer from the installation checkout](https://github.com/VeoveoAI/veoveo-template-installation/blob/main/installer/README.md)
+with support for diagnostic JSON. The preflight example allows for 50 GiB of
+additional writes. Substitute the expected peak for the work you plan to run.
 
 ```sh
 veoveo installation versions --repository /path/to/installation

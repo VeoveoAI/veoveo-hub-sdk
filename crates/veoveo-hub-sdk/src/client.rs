@@ -1033,6 +1033,8 @@ impl<R: ToolCall> IntoFuture for Call<R> {
     }
 }
 
+type TaskObserver = Box<dyn FnOnce(&str) + Send>;
+
 /// A call of a tool by its Hub name, which runs when awaited.
 #[must_use = "a call runs when it is awaited"]
 pub struct CallByName {
@@ -1040,7 +1042,7 @@ pub struct CallByName {
     name: HubToolName,
     arguments: JsonObject,
     timeout: Option<Duration>,
-    on_task: Option<Box<dyn FnOnce(&str) + Send>>,
+    on_task: Option<TaskObserver>,
 }
 
 impl CallByName {

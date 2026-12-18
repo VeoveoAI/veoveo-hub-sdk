@@ -138,7 +138,7 @@ async fn run(
     tool: &str,
     arguments: &str,
     limits: Limits,
-    observe_task: impl FnOnce(&str) + Send + 'static,
+    observe_task: impl Fn(&str) + Clone + Send + 'static,
 ) -> Result<Step> {
     let parsed = if arguments.trim().is_empty() {
         Ok(JsonObject::new())
@@ -178,7 +178,12 @@ async fn run(
             tool: tool.to_owned(),
             arguments,
             is_error: true,
-            result: json!({ "isError": true, "error": format!("{error:#}") }),
+            result: json!({ "isError": true, "error": match error.downcast_ref::<CallError>() {
+                Some(CallError::Rejected { .. }) => "the Hub rejected the tool request",
+                Some(CallError::Refused { .. }) => "the Hub refused authorization for the tool",
+                Some(CallError::Task { .. }) => "the Task ended without a successful result",
+                _ => "the tool call did not return a usable result",
+            } }),
         },
     })
 }
@@ -188,14 +193,29 @@ async fn call(
     tool: &str,
     arguments: JsonObject,
     limits: Limits,
-    observe_task: impl FnOnce(&str) + Send + 'static,
+    observe_task: impl Fn(&str) + Clone + Send + 'static,
 ) -> Result<CallToolResult> {
     let name = HubToolName::parse(tool)?;
-    Ok(client
+    let result = client
         .call_tool(name, arguments)
-        .on_task(observe_task)
+        .on_task(observe_task.clone())
         .timeout(limits.tool_deadline)
-        .await?)
+        .await?;
+    if let Some(task) = related_task_id(&result) {
+        observe_task(task);
+    }
+    Ok(result)
+}
+
+/// The canonical related Task ID a tool result names, when present.
+pub fn related_task_id(result: &CallToolResult) -> Option<&str> {
+    result
+        .meta
+        .as_ref()?
+        .0
+        .get(veoveo_hub_sdk::RELATED_TASK_META_KEY)?
+        .get("taskId")?
+        .as_str()
 }
 
 /// A tool result as the model reads it: its text, its structured content, and each

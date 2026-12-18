@@ -101,8 +101,12 @@ cargo test --locked -p veoveo-hub-sdk-cli --test installed_qualification install
 ```
 
 The driver verifies the reader role and fixture before locally committing a
-marker and attempting one native push. The native permission refusal is required.
-A fresh clone must retain the expected head and original ordinary file manifest.
+marker and attempting one native push. The report retains the signed native
+status from the CLI’s fixed diagnostic and whether either push receipt is
+present. Only native status 17 without a receipt qualifies. A fresh clone must
+retain the expected head and original ordinary file manifest, even when the
+returned push result fails the refusal check. Reconciliation does not retry a
+write or establish a permission denial for an unexpected status.
 
 ### Restricted repository access
 

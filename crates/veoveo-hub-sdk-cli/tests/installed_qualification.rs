@@ -1383,14 +1383,30 @@ async fn installed_reader_cannot_push() -> Result<()> {
             &["lore", "push"],
         )
         .await?;
-    // Lore's pinned native NotAuthorized error has status 17. The CLI emits this
-    // fixed local status diagnostic, not server-provided trace text.
-    runner.check(
+    // Preserve the observed status and receipt presence before checking the
+    // refusal. The CLI constructs the fixed diagnostic from Lore's FFI status.
+    runner.fact(
+        denied.stage,
+        "loreStatus",
+        json!(native_lore_status(&denied)),
+    );
+    runner.fact(
+        denied.stage,
+        "pushPresent",
+        json!(denied.document.get("push").is_some()),
+    );
+    runner.fact(
+        denied.stage,
+        "partialPushPresent",
+        json!(denied.document.get("partialPush").is_some()),
+    );
+    let refusal = runner.check(
         denied.stage,
         "native_authorization_refusal",
         native_reader_denial(&denied),
-    )?;
-    runner.fact(denied.stage, "loreStatus", json!(17));
+    );
+    // Read back the remote even if the returned result did not prove a denial.
+    // An unchanged checkout cannot make an unrelated error an authorization refusal.
     let fresh = scratch.path().join("reader-fresh");
     clone(
         &mut runner,
@@ -1418,15 +1434,25 @@ async fn installed_reader_cannot_push() -> Result<()> {
     scratch
         .close()
         .map_err(|_| anyhow::anyhow!("could not clean the disposable reader directories"))?;
+    refusal?;
     runner.finish();
     Ok(())
+}
+
+fn native_lore_status(answer: &Answer) -> Option<i32> {
+    let encoded = answer.document["error"]["message"]
+        .as_str()?
+        .strip_prefix("native Lore command failed (Lore status ")?
+        .strip_suffix(')')?;
+    let status: i32 = encoded.parse().ok()?;
+    (status.to_string() == encoded).then_some(status)
 }
 
 fn native_reader_denial(answer: &Answer) -> bool {
     answer.exit == 1
         && answer.document["status"] == 1
         && answer.document["error"]["code"] == "command_failed"
-        && answer.document["error"]["message"] == "native Lore command failed (Lore status 17)"
+        && native_lore_status(answer) == Some(17)
         && answer.document.get("push").is_none()
         && answer.document.get("partialPush").is_none()
 }
@@ -1536,6 +1562,33 @@ mod contract_tests {
     use super::*;
 
     #[test]
+    fn native_status_evidence_accepts_only_the_canonical_signed_diagnostic() {
+        let answer = |message: &str| Answer {
+            stage: 0,
+            exit: 1,
+            document: json!({"status":1,"error":{"code":"command_failed","message":message}}),
+        };
+        for status in [-1, 0, 16, 17, 19, 28, 80, i32::MIN, i32::MAX] {
+            let message = format!("native Lore command failed (Lore status {status})");
+            assert_eq!(native_lore_status(&answer(&message)), Some(status));
+            assert_eq!(native_reader_denial(&answer(&message)), status == 17);
+        }
+        for message in [
+            "native Lore command failed (Lore status +17)",
+            "native Lore command failed (Lore status 017)",
+            "native Lore command failed (Lore status 17 )",
+            "native Lore command failed (Lore status -0)",
+            "native Lore command failed (Lore status 2147483648)",
+            "native Lore command failed (Lore status 17) extra",
+            "Lore status 17: another diagnostic",
+            "timeout",
+        ] {
+            assert_eq!(native_lore_status(&answer(message)), None);
+            assert!(!native_reader_denial(&answer(message)));
+        }
+    }
+
+    #[test]
     fn an_unrelated_error_is_never_a_reader_permission_denial() {
         let answer = |message: &str| Answer {
             stage: 0,
@@ -1553,6 +1606,18 @@ mod contract_tests {
         partial.document["partialPush"] =
             json!({"repository":"fixture","branch":"main","revision":"revision"});
         assert!(!native_reader_denial(&partial));
+        let mut full = answer("native Lore command failed (Lore status 17)");
+        full.document["push"] = Value::Null;
+        assert!(!native_reader_denial(&full));
+        let mut wrong_code = answer("native Lore command failed (Lore status 17)");
+        wrong_code.document["error"]["code"] = json!("tool_error");
+        assert!(!native_reader_denial(&wrong_code));
+        let mut wrong_status = answer("native Lore command failed (Lore status 17)");
+        wrong_status.document["status"] = json!(0);
+        assert!(!native_reader_denial(&wrong_status));
+        let mut wrong_exit = answer("native Lore command failed (Lore status 17)");
+        wrong_exit.exit = 0;
+        assert!(!native_reader_denial(&wrong_exit));
         let direct = |text: &str| Answer {
             stage: 0,
             exit: 1,

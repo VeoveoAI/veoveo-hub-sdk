@@ -550,8 +550,14 @@ checkout code or applies an installation plan.
 2. A second caller must have a direct reader grant and the matching native
    identity. Both writing scenarios require the selected fixture server and a
    regular `openshell/run` with execute permission on Unix. The reader commits
-   a local marker and attempts one push. Only native authorization refusal
-   qualifies. A fresh clone must still have the original head and file manifest.
+   a local marker and attempts one push. Evidence records the signed native
+   status from the CLI’s fixed diagnostic when present, and the presence of
+   complete and partial push receipts, before evaluating the refusal. Only
+   native authorization refusal (status 17 without either receipt) qualifies.
+   For any returned push result the driver independently clones again to check
+   the original head and file manifest, even when the refusal assertion fails.
+   Reconciliation cannot turn an unexpected status into a permission denial.
+   The write is never retried.
 3. After the owner removes the grant outside the driver, the same authenticated
    caller must see the repository disappear from the catalog and receive
    matching denials through the CLI and the underlying MCP tool.

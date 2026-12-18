@@ -158,6 +158,10 @@ name = "rhai"
 required-features = ["testing"]
 
 [[test]]
+name = "ontology"
+required-features = ["testing"]
+
+[[test]]
 name = "pg_knowledge"
 required-features = ["testing"]
 

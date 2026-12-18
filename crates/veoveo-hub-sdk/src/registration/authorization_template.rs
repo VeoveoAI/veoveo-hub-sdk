@@ -1,6 +1,6 @@
 //! Inverse matching for the native MCP route profile, distinct from policy selectors.
 //! Domain address parsers still admit the captured field values.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use veoveo_types::{ResourceTemplateUri, ResourceUri, UriSegment};
 
 use super::authorization_decision::{self, Path};
@@ -95,7 +95,6 @@ impl<'a> AuthorizationTemplate<'a> {
         })
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn scheme(&self) -> &str {
         self.scheme
     }
@@ -128,6 +127,78 @@ impl<'a> AuthorizationTemplate<'a> {
                 query: parts.query_parameters().keys(),
             },
         )
+    }
+
+    /// The description-pair profile accepts one or more whole scalar path
+    /// variables, without a reserved tail or an optional query expansion.
+    pub(crate) fn plain_scalar_variables<'t>(
+        &self,
+        template: &'t ResourceTemplateUri,
+    ) -> Option<BTreeSet<&'t str>> {
+        if !self.query.is_empty() || self.path.iter().any(|part| matches!(part, Path::Tail)) {
+            return None;
+        }
+        let variables: BTreeSet<_> = template.variables().collect();
+        (!variables.is_empty()
+            && variables.len()
+                == self
+                    .path
+                    .iter()
+                    .filter(|part| matches!(part, Path::Scalar))
+                    .count()
+            && variables.len() == template.variables().count())
+        .then_some(variables)
+    }
+
+    /// Whether this plain scalar template can overlap another native path.
+    /// A terminal reserved tail can match its remaining segments, and a
+    /// template's optional query expansion also admits an address without one.
+    pub(crate) fn plain_scalar_overlaps(&self, other: &Self) -> bool {
+        if self.scheme != other.scheme
+            || self.authority != other.authority
+            || (other.trailing_slash && !self.trailing_slash)
+        {
+            return false;
+        }
+        let active = self.path.len()
+            + if self.trailing_slash && !other.trailing_slash {
+                1
+            } else {
+                0
+            };
+        let tail = matches!(other.path.last(), Some(Path::Tail));
+        if (tail && active < other.path.len() - 1) || (!tail && active != other.path.len()) {
+            return false;
+        }
+        self.path.iter().zip(&other.path).all(|(left, right)| {
+            !matches!((left, right), (Path::Literal(left), Path::Literal(right)) if left != right)
+        })
+    }
+
+    /// Capture decoded scalar values using the native matcher, then require
+    /// that Core's canonical expansion reconstructs the supplied URI exactly.
+    pub(crate) fn plain_scalar_values(
+        &self,
+        template: &ResourceTemplateUri,
+        uri: &ResourceUri,
+    ) -> Option<BTreeMap<String, String>> {
+        self.plain_scalar_variables(template)?;
+        let parts = uri.components().ok()?;
+        if parts.has_query() || !self.matches(uri) {
+            return None;
+        }
+        let mut variables = template.variables();
+        let mut values = BTreeMap::new();
+        for (part, segment) in self.path.iter().zip(parts.path_segments()) {
+            if matches!(part, Path::Scalar) {
+                values.insert(variables.next()?.to_owned(), segment.into_owned());
+            }
+        }
+        if variables.next().is_some() || template.expand_scalars(&values).ok().as_ref() != Some(uri)
+        {
+            return None;
+        }
+        Some(values)
     }
 }
 

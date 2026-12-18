@@ -1119,6 +1119,50 @@ authority. The loader receives the admitted skill name, and the SDK serves only
 the requested package, name and file from that skill. Scope and content decisions are
 independent. A file's digest identifies the bytes without granting access.
 
+## Ontology
+
+The `ai.veoveo/ontology` MCP extension describes a native record by its ordinary
+resource URI. The description role works independently of knowledge search.
+A provider with a registered description pair advertises
+`{"revision":1,"roles":["description"]}` in the extension settings on
+`server/discover`. Without a pair the provider omits this extension.
+
+Register the ordinary template first. The typed `ontology` registration adds
+a distinct description template in the same provider and scheme with the
+same read policy and a no-store response. Both use the same nonempty set of
+unique, simple path variables with identity bindings. Setup rejects a missing
+or mismatched source type, duplicate pairing, ambiguous or unbound variables,
+or an incompatible route. The ordinary template keeps its native content,
+including any independent knowledge marker. Its additional
+`_meta["ai.veoveo/ontology"]` carries `revision` 1, `descriptionTemplate` and
+`bindings`, an object mapping each description variable to the corresponding
+record variable. Consumers check the revision, pair and bindings, expand the
+advertised template with the record's values and call `resources/read`.
+
+The description template and its single text response have media type
+`application/ld+json`. The read result carries
+`_meta["ai.veoveo/ontology"] = {"revision":1}` so the Hub projects only this
+profile's typed identifiers and leaves ordinary JSON-LD untouched.
+The record owner repeats the native record authorization
+and verifies every participant and source for this caller on each read.
+Unavailable relationships disappear completely. A denied subject fails the
+read. Neither a marker nor a previous response is a grant.
+
+The first profile uses a JSON-LD node with the native record URI as `@id`,
+a nonempty array of absolute vocabulary IRIs as `@type`, and optional direct
+or `@reverse` relationships. Each full predicate IRI maps to an array of nodes
+with a native `@id`, types and optional links to documents that cite the node
+under [`http://purl.org/dc/terms/isReferencedBy`](https://www.dublincore.org/specifications/dublin-core/dcmi-terms/#isReferencedBy)
+as an array of `{"@id": ...}` objects. A
+reverse reference makes the linked node the subject of that predicate.
+All terms are expanded. No remote context, temporary transfer URL, caller
+identifier or arbitrary user metadata is needed. The record URI must agree
+with the paired route at the same variable values. Hub projects local record
+identifiers through the selected runner and preserves other providers' URIs.
+Clients combine records within one installation and preserve its identity
+on export. Revision 1 defines the description role only. A consumer requiring
+another role or revision must decline that operation.
+
 ## Rhai
 
 The `ai.veoveo/rhai` MCP extension describes the embedded scripting capability

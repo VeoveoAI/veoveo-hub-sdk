@@ -2,16 +2,20 @@
 //!
 //! [`assert_sql_confined`] fails a server whose SQL names any schema but its own. A
 //! server reaches core state, such as its Tasks, usage and audit, only through this SDK
-//! and core's runtime API. [`knowledge`] and [`rhai`] check, over a server's own fixture,
+//! and core's runtime API. [`knowledge`], [`ontology`] and [`rhai`] check, over a server's own fixture,
 //! that the server expresses those contracts.
 #[cfg(feature = "server")]
 mod knowledge;
+#[cfg(feature = "server")]
+mod ontology;
 #[cfg(feature = "server")]
 mod rhai;
 mod sql_confinement;
 
 #[cfg(feature = "server")]
 pub use knowledge::{SYNTHETIC_SIGNATURE, knowledge, synthetic_media};
+#[cfg(feature = "server")]
+pub use ontology::ontology;
 #[cfg(feature = "server")]
 pub use rhai::rhai;
 pub use sql_confinement::{SqlFinding, SqlProblem, assert_sql_confined, check_sql_confined};

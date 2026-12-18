@@ -131,6 +131,9 @@ impl McpResourceTemplate {
     pub fn descriptor(&self) -> &ResourceTemplate {
         &self.descriptor
     }
+    pub(crate) fn descriptor_mut(&mut self) -> &mut ResourceTemplate {
+        &mut self.descriptor
+    }
 }
 
 /// A validated setup consumed by hosted handlers for initialization and discovery.
@@ -223,6 +226,17 @@ impl<C: McpServerContract> McpServerSetup<C> {
             );
         } else {
             extensions.remove(crate::rhai::EXTENSION_ID);
+        }
+        if C::Server::routes().has_ontology() {
+            let serde_json::Value::Object(settings) =
+                serde_json::to_value(crate::ontology::OntologyCapability::description())
+                    .expect("ontology capability serializes")
+            else {
+                unreachable!("ontology capability is an object");
+            };
+            extensions.insert(crate::ontology::EXTENSION_ID.to_owned(), settings);
+        } else {
+            extensions.remove(crate::ontology::EXTENSION_ID);
         }
         // The skills extension is declared exactly when the server embeds a skill, without
         // `resources/directory/read`: every manifest is complete.

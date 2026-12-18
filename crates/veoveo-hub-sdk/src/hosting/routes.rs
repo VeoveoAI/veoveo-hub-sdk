@@ -364,6 +364,7 @@ struct ResourceRoute<D: DomainServer> {
     policy: RoutePolicy,
     invoke: ReadHandler<D>,
     singleton_type: Option<TypeId>,
+    template_type: Option<TypeId>,
     knowledge: Option<MarkedTemplate>,
 }
 
@@ -419,6 +420,17 @@ impl<D: DomainServer> Routes<D> {
             .tools
             .values()
             .any(|route| route.resource_meta.contains_key(crate::rhai::EXTENSION_ID))
+    }
+    pub(crate) fn has_ontology(&self) -> bool {
+        self.inner.resources.iter().any(|route| {
+            route.template.as_ref().is_some_and(|template| {
+                template
+                    .descriptor()
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.0.contains_key(crate::ontology::EXTENSION_ID))
+            })
+        })
     }
     /// The templates the routes mark as knowledge collections.
     pub(crate) fn marked_templates(&self) -> impl Iterator<Item = &MarkedTemplate> {
@@ -687,7 +699,33 @@ impl<D: DomainServer> RoutesBuilder<D> {
                 "duplicate typed resource template route"
             );
         }
+        for existing in &self.resources {
+            assert!(
+                !Self::ontology_overlap(&route, existing)
+                    && !Self::ontology_overlap(existing, &route),
+                "ontology description route overlaps another resource"
+            );
+        }
         self.resources.push(route);
+    }
+
+    fn ontology_overlap(description: &ResourceRoute<D>, other: &ResourceRoute<D>) -> bool {
+        use crate::registration::authorization_template::AuthorizationTemplate;
+        let Some(template) = description.template.as_ref().filter(|template| {
+            template.descriptor().mime_type.as_deref() == Some(crate::ontology::MIME_TYPE)
+        }) else {
+            return false;
+        };
+        let parsed =
+            AuthorizationTemplate::parse(template.template()).expect("typed description template");
+        other.fixed.as_ref().is_some_and(|resource| {
+            parsed
+                .plain_scalar_values(template.template(), resource.address())
+                .is_some()
+        }) || other.template.as_ref().is_some_and(|other| {
+            crate::ontology::templates_overlap(template.template(), other.template())
+                .expect("typed resource templates")
+        })
     }
     pub fn uses(mut self, permission: PermissionName) -> Self {
         self.uses.push(permission);
@@ -1061,6 +1099,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             policy,
             invoke,
             singleton_type: None,
+            template_type: None,
             knowledge: None,
         });
         self
@@ -1403,6 +1442,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             policy,
             invoke,
             singleton_type: Some(TypeId::of::<R>()),
+            template_type: None,
             knowledge: None,
         });
         self
@@ -1418,6 +1458,150 @@ impl<D: DomainServer> RoutesBuilder<D> {
         F: Future<Output = Result<R::Content, ErrorData>> + Send + 'static,
     {
         self.resource_template(R::TEMPLATE, R::from_address, builder)
+    }
+
+    /// Add the no-store JSON-LD description for an already registered ordinary
+    /// typed member template. The two routes use the same read policy and
+    /// bind the same path variables. Only the ordinary template is marked.
+    pub fn ontology<Record, Description, H, F>(
+        mut self,
+        builder: ResourceBuilder<Description, Ready<H>, Ready<RoutePolicy>, Ready<ReadCache>>,
+    ) -> Self
+    where
+        Record: TemplateRead<Provider = <D::Contract as McpServerContract>::Provider>,
+        Description: TemplateRead<
+                Provider = <D::Contract as McpServerContract>::Provider,
+                Content = crate::ontology::OntologyDescription,
+            > + Send,
+        H: Fn(D, Description, RequestContext<RoleServer>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<crate::ontology::OntologyDescription, ErrorData>>
+            + Send
+            + 'static,
+    {
+        use crate::ontology::{EXTENSION_ID, MIME_TYPE, OntologyMarker, OntologyReadMarker};
+
+        assert!(
+            builder.knowledge.is_none(),
+            "an ontology description is not a knowledge collection"
+        );
+        assert_eq!(
+            builder.cache.0,
+            ReadCache::NoStore,
+            "ontology descriptions require no-store"
+        );
+        let source_uri = ResourceTemplateUri::new(Record::TEMPLATE).expect("typed record template");
+        let description_uri =
+            ResourceTemplateUri::new(Description::TEMPLATE).expect("typed description template");
+        let marker = OntologyMarker::new(&source_uri, description_uri.clone())
+            .expect("invalid ontology template pair");
+        assert_eq!(
+            source_uri.as_str().split_once("://").unwrap().0,
+            D::Contract::scheme().as_str(),
+            "ontology templates stay in their provider's scheme"
+        );
+        let source = self
+            .resources
+            .iter_mut()
+            .find(|route| {
+                route
+                    .template
+                    .as_ref()
+                    .is_some_and(|template| template.template() == &source_uri)
+            })
+            .expect("ontology requires a registered ordinary record template");
+        assert_eq!(
+            source.template_type,
+            Some(TypeId::of::<Record>()),
+            "ontology requires the registered ordinary record type"
+        );
+        assert_eq!(
+            source.policy.access(),
+            builder.policy.0.access(),
+            "ontology description and record require the same policy"
+        );
+        assert!(
+            !matches!(&source.policy, RoutePolicy::Permission(permission)
+                if permission.access != crate::registration::Access::Read),
+            "ontology descriptions require a read policy"
+        );
+        let descriptor = source.template.as_mut().unwrap().descriptor_mut();
+        assert!(
+            descriptor
+                .meta
+                .get_or_insert_with(MetaObject::new)
+                .insert(
+                    EXTENSION_ID.to_owned(),
+                    serde_json::to_value(&marker).expect("ontology marker serializes")
+                )
+                .is_none(),
+            "a record has one ontology description pair"
+        );
+        let template = McpResourceTemplate::new(description_uri, |uri| {
+            ResourceTemplate::new(uri, builder.name).with_mime_type(MIME_TYPE)
+        })
+        .expect("typed ontology description descriptor");
+        let access = builder.policy.0;
+        let policy = access.clone();
+        let handler = Arc::new(builder.reader.0);
+        let invoke: ReadHandler<D> = Arc::new(move |domain, requested, context| {
+            let parsed = Description::Address::parse(&requested).ok()?;
+            let read = Description::from_address(&parsed)?;
+            let handler = handler.clone();
+            let access = access.clone();
+            let source_uri = source_uri.clone();
+            let marker = marker.clone();
+            Some(Box::pin(async move {
+                access.check(&context)?;
+                let invalid =
+                    || ErrorData::invalid_params("invalid ontology description address", None);
+                if read.uri().ok().as_ref() != Some(&requested) {
+                    return Err(invalid());
+                }
+                let expected = marker
+                    .record_uri(&source_uri, &requested)
+                    .map_err(|_| invalid())?;
+                {
+                    let record_address =
+                        Record::Address::parse(&expected).map_err(|_| invalid())?;
+                    let record = Record::from_address(&record_address).ok_or_else(invalid)?;
+                    if record.uri().ok().as_ref() != Some(&expected) {
+                        return Err(invalid());
+                    }
+                }
+                let output = handler(domain, read, context).await?;
+                output.check_subject(&expected).map_err(|_| {
+                    ErrorData::internal_error(
+                        "invalid ontology description returned by record owner",
+                        None,
+                    )
+                })?;
+                let text = serde_json::to_string(&output).map_err(|_| {
+                    ErrorData::internal_error("ontology description serialization failed", None)
+                })?;
+                let mut result = ReadResourceResult::new(vec![
+                    rmcp::model::ResourceContents::text(text, requested.as_str())
+                        .with_mime_type(MIME_TYPE),
+                ]);
+                let mut meta = MetaObject::new();
+                meta.insert(
+                    EXTENSION_ID.to_owned(),
+                    serde_json::to_value(OntologyReadMarker::new())
+                        .expect("ontology read marker serializes"),
+                );
+                result.meta = Some(meta);
+                Ok((result, ReadCache::NoStore))
+            }))
+        });
+        self.insert_resource(ResourceRoute {
+            fixed: None,
+            template: Some(template),
+            policy,
+            invoke,
+            singleton_type: None,
+            template_type: None,
+            knowledge: None,
+        });
+        self
     }
     pub fn collection_resource<R, H, F>(
         mut self,
@@ -1473,6 +1657,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             policy,
             invoke,
             singleton_type: None,
+            template_type: None,
             knowledge: None,
         });
         self
@@ -1531,6 +1716,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             policy,
             invoke,
             singleton_type: None,
+            template_type: Some(TypeId::of::<R>()),
             knowledge,
         });
         self

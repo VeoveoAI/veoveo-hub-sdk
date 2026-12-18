@@ -24,6 +24,7 @@ pub mod hub;
 pub mod identity;
 pub mod jsonrpc_codes;
 pub mod knowledge;
+pub mod ontology;
 pub mod registration;
 pub mod rhai;
 pub mod skills;

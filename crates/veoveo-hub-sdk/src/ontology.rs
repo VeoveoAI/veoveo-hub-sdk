@@ -1,0 +1,356 @@
+//! Runtime-independent contract for JSON-LD descriptions of native records.
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize};
+use veoveo_types::{ResourceTemplateUri, ResourceUri};
+
+use crate::registration::authorization_template::AuthorizationTemplate;
+
+pub const EXTENSION_ID: &str = "ai.veoveo/ontology";
+pub const REVISION: u32 = 1;
+pub const MIME_TYPE: &str = "application/ld+json";
+pub const REFERENCED_BY: &str = "http://purl.org/dc/terms/isReferencedBy";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OntologyError {
+    #[error("unsupported ontology revision or role")]
+    Unsupported,
+    #[error("ontology templates require distinct, uniquely bound simple path variables")]
+    InvalidPair,
+    #[error("resource URI does not match its ontology template")]
+    AddressMismatch,
+    #[error(
+        "ontology vocabulary terms must be absolute HTTP(S) IRIs without credentials or queries"
+    )]
+    InvalidVocabulary,
+    #[error("ontology identifiers must be native resource URIs without queries or fragments")]
+    InvalidIdentifier,
+    #[error("ontology nodes require at least one type")]
+    MissingType,
+    #[error("ontology relationship has no related nodes")]
+    EmptyRelationship,
+    #[error("ontology subject does not name its paired record")]
+    SubjectMismatch,
+}
+
+fn deserialize_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let revision = u32::deserialize(deserializer)?;
+    if revision != REVISION {
+        return Err(serde::de::Error::custom(OntologyError::Unsupported));
+    }
+    Ok(revision)
+}
+
+/// Check whether an ontology record or description template can overlap another
+/// native resource template. The second template may include a terminal reserved
+/// tail or optional query expansion. An unsupported template fails admission.
+pub fn templates_overlap(
+    scalar: &ResourceTemplateUri,
+    other: &ResourceTemplateUri,
+) -> Result<bool, OntologyError> {
+    let source = AuthorizationTemplate::parse(scalar).ok_or(OntologyError::InvalidPair)?;
+    source
+        .plain_scalar_variables(scalar)
+        .ok_or(OntologyError::InvalidPair)?;
+    let other = AuthorizationTemplate::parse(other).ok_or(OntologyError::InvalidPair)?;
+    Ok(source.plain_scalar_overlaps(&other))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum OntologyRole {
+    Description,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OntologyCapability {
+    #[serde(deserialize_with = "deserialize_revision")]
+    #[schemars(range(min = 1, max = 1))]
+    pub revision: u32,
+    #[serde(deserialize_with = "deserialize_roles")]
+    #[schemars(length(min = 1, max = 1))]
+    pub roles: Vec<OntologyRole>,
+}
+fn deserialize_roles<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<OntologyRole>, D::Error> {
+    let roles = Vec::<OntologyRole>::deserialize(deserializer)?;
+    if roles != [OntologyRole::Description] {
+        return Err(serde::de::Error::custom(OntologyError::Unsupported));
+    }
+    Ok(roles)
+}
+impl OntologyCapability {
+    pub fn description() -> Self {
+        Self {
+            revision: REVISION,
+            roles: vec![OntologyRole::Description],
+        }
+    }
+    pub fn validate(&self) -> Result<(), OntologyError> {
+        if *self == Self::description() {
+            Ok(())
+        } else {
+            Err(OntologyError::Unsupported)
+        }
+    }
+}
+
+/// Marks only the ordinary record template. A consumer checks the marker
+/// against that record template before resolving concrete descriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OntologyMarker {
+    #[serde(deserialize_with = "deserialize_revision")]
+    #[schemars(range(min = 1, max = 1))]
+    pub revision: u32,
+    pub description_template: ResourceTemplateUri,
+    pub bindings: BTreeMap<String, String>,
+}
+impl OntologyMarker {
+    pub fn new(
+        record: &ResourceTemplateUri,
+        description_template: ResourceTemplateUri,
+    ) -> Result<Self, OntologyError> {
+        let source = AuthorizationTemplate::parse(record).ok_or(OntologyError::InvalidPair)?;
+        let description = AuthorizationTemplate::parse(&description_template)
+            .ok_or(OntologyError::InvalidPair)?;
+        let variables = source
+            .plain_scalar_variables(record)
+            .ok_or(OntologyError::InvalidPair)?;
+        let description_variables = description
+            .plain_scalar_variables(&description_template)
+            .ok_or(OntologyError::InvalidPair)?;
+        if !native_scheme(source.scheme())
+            || source.scheme() != description.scheme()
+            || variables != description_variables
+            || source.plain_scalar_overlaps(&description)
+        {
+            return Err(OntologyError::InvalidPair);
+        }
+        let bindings = variables
+            .iter()
+            .map(|name| ((*name).to_owned(), (*name).to_owned()))
+            .collect();
+        Ok(Self {
+            revision: REVISION,
+            description_template,
+            bindings,
+        })
+    }
+
+    pub fn validate(&self, record: &ResourceTemplateUri) -> Result<(), OntologyError> {
+        if self.revision != REVISION {
+            return Err(OntologyError::Unsupported);
+        }
+        let expected = Self::new(record, self.description_template.clone())?;
+        if self.bindings == expected.bindings {
+            Ok(())
+        } else {
+            Err(OntologyError::InvalidPair)
+        }
+    }
+
+    pub fn description_uri(
+        &self,
+        record: &ResourceTemplateUri,
+        record_uri: &ResourceUri,
+    ) -> Result<ResourceUri, OntologyError> {
+        self.validate(record)?;
+        let variables = AuthorizationTemplate::parse(record)
+            .and_then(|source| source.plain_scalar_values(record, record_uri))
+            .ok_or(OntologyError::AddressMismatch)?;
+        self.description_template
+            .expand_scalars(&variables)
+            .map_err(|_| OntologyError::AddressMismatch)
+    }
+
+    pub fn record_uri(
+        &self,
+        record: &ResourceTemplateUri,
+        description_uri: &ResourceUri,
+    ) -> Result<ResourceUri, OntologyError> {
+        self.validate(record)?;
+        let variables = AuthorizationTemplate::parse(&self.description_template)
+            .and_then(|description| {
+                description.plain_scalar_values(&self.description_template, description_uri)
+            })
+            .ok_or(OntologyError::AddressMismatch)?;
+        record
+            .expand_scalars(&variables)
+            .map_err(|_| OntologyError::AddressMismatch)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OntologyReadMarker {
+    #[serde(deserialize_with = "deserialize_revision")]
+    #[schemars(range(min = 1, max = 1))]
+    pub revision: u32,
+}
+impl OntologyReadMarker {
+    pub const fn new() -> Self {
+        Self { revision: REVISION }
+    }
+}
+impl Default for OntologyReadMarker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A complete, canonical vocabulary IRI. No context-prefix expansion is
+/// implicit in the wire profile.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct VocabularyIri(String);
+impl VocabularyIri {
+    pub fn new(value: impl Into<String>) -> Result<Self, OntologyError> {
+        let value = value.into();
+        let url = url::Url::parse(&value).map_err(|_| OntologyError::InvalidVocabulary)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.as_str() != value
+        {
+            return Err(OntologyError::InvalidVocabulary);
+        }
+        Ok(Self(value))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl TryFrom<String> for VocabularyIri {
+    type Error = OntologyError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+impl From<VocabularyIri> for String {
+    fn from(value: VocabularyIri) -> Self {
+        value.0
+    }
+}
+
+fn native_scheme(scheme: &str) -> bool {
+    !matches!(
+        scheme,
+        "http" | "https" | "ui" | "skill" | "file" | "ftp" | "ws" | "wss"
+    )
+}
+
+fn check_identifier(id: &ResourceUri) -> Result<(), OntologyError> {
+    let parts = id
+        .components()
+        .map_err(|_| OntologyError::InvalidIdentifier)?;
+    if !native_scheme(parts.scheme()) || parts.has_query() {
+        return Err(OntologyError::InvalidIdentifier);
+    }
+    Ok(())
+}
+
+fn deserialize_native_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ResourceUri, D::Error> {
+    let id = ResourceUri::deserialize(deserializer)?;
+    check_identifier(&id).map_err(serde::de::Error::custom)?;
+    Ok(id)
+}
+
+fn deserialize_types<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<VocabularyIri>, D::Error> {
+    let types = Vec::<VocabularyIri>::deserialize(deserializer)?;
+    if types.is_empty() {
+        return Err(serde::de::Error::custom(OntologyError::MissingType));
+    }
+    Ok(types)
+}
+
+fn check_node(id: &ResourceUri, types: &[VocabularyIri]) -> Result<(), OntologyError> {
+    check_identifier(id)?;
+    if types.is_empty() {
+        return Err(OntologyError::MissingType);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeReference {
+    #[serde(rename = "@id", deserialize_with = "deserialize_native_id")]
+    pub id: ResourceUri,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelatedNode {
+    #[serde(rename = "@id", deserialize_with = "deserialize_native_id")]
+    pub id: ResourceUri,
+    #[serde(rename = "@type", deserialize_with = "deserialize_types")]
+    #[schemars(length(min = 1))]
+    pub types: Vec<VocabularyIri>,
+    #[serde(
+        rename = "http://purl.org/dc/terms/isReferencedBy",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub referenced_by: Vec<NodeReference>,
+}
+
+pub type Relationships = BTreeMap<VocabularyIri, Vec<RelatedNode>>;
+
+/// One expanded JSON-LD node. Both relation maps accept only complete
+/// predicate IRIs and typed related nodes, never arbitrary metadata values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, crate::SingleOutput)]
+pub struct OntologyDescription {
+    #[serde(rename = "@id", deserialize_with = "deserialize_native_id")]
+    pub id: ResourceUri,
+    #[serde(rename = "@type", deserialize_with = "deserialize_types")]
+    #[schemars(length(min = 1))]
+    pub types: Vec<VocabularyIri>,
+    #[serde(flatten)]
+    pub direct: Relationships,
+    #[serde(
+        rename = "@reverse",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub reverse: Relationships,
+}
+impl OntologyDescription {
+    /// Check the admitted shape and native identifiers before publishing or
+    /// using a decoded description. The owner establishes actual access.
+    pub fn validate(&self) -> Result<(), OntologyError> {
+        check_node(&self.id, &self.types)?;
+        for nodes in self.direct.values().chain(self.reverse.values()) {
+            if nodes.is_empty() {
+                return Err(OntologyError::EmptyRelationship);
+            }
+            for node in nodes {
+                check_node(&node.id, &node.types)?;
+                for evidence in &node.referenced_by {
+                    check_identifier(&evidence.id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_subject(&self, expected: &ResourceUri) -> Result<(), OntologyError> {
+        self.validate()?;
+        if self.id == *expected {
+            Ok(())
+        } else {
+            Err(OntologyError::SubjectMismatch)
+        }
+    }
+}

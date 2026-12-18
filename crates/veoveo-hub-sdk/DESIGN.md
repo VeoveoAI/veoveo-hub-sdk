@@ -278,6 +278,8 @@ The generic named tool call's optional `CallByName::on_task` observes the accept
 Task's opaque identifier before the client waits on its subscription. If waiting
 times out, the caller can retain that identifier and inspect the existing Task
 without replaying the admitted call or automatically requesting its cancellation.
+The standard related-Task metadata key is public for contract and client consumers
+as well as the server, so result readers need no server feature.
 
 ## Stateless Transport And Explicit State
 

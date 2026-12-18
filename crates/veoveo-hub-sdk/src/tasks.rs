@@ -111,7 +111,7 @@ pub fn now_utc() -> DateTime<Utc> {
     Utc::now()
 }
 
-pub const RELATED_TASK_META_KEY: &str = "io.modelcontextprotocol/related-task";
+pub use crate::RELATED_TASK_META_KEY;
 
 pub fn related_task_meta(task_id: impl Into<String>) -> MetaObject {
     let mut meta = JsonObject::new();

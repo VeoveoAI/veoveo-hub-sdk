@@ -500,6 +500,65 @@ symbols, so a combined Cargo test invocation can cause duplicate symbols at link
 time. Package selection keeps both dependency graphs intact. The Docker gate
 runs both groups with the same nextest CI profile and saves both JUnit reports.
 
+## Installed CLI Qualification
+
+The [installed scenarios](tests/installed_qualification/README.md) run against a
+separately installed `veoveo`. Each matches an independently supplied binary
+SHA-256, inherits the caller's context, closes stdin and requests noninteractive
+JSON. Commands have deadlines and output limits. The driver rejects incomplete
+or malformed JSON. It records stage times, exit status, byte counts, checked
+results, binary identities, repository and revision IDs, aggregate file hashes
+and the fixture's marker. Raw command output, personal identities, private paths
+and credentials stay out of the report.
+
+The two read-only scenarios run independently.
+
+- The user checks Hub admission, MCP discovery and native access, compares
+  `lore access` with the corresponding MCP result and clones into a fresh
+  directory. The repository, branch, head and file contents must match an
+  independent reference before and after running full diagnostics in the clone.
+  The manifest excludes `.lore` and rejects symlinks and special files. It orders
+  regular files by path components. Each record contains the four-byte UTF-8
+  path length, path with `/` separators, eight-byte file length and raw 32-byte
+  SHA-256 of the file. Lengths are big-endian. The manifest is the SHA-256 of
+  the concatenated records. Limits are 10,000 files, 20,000 entries and 200 MiB.
+- The operator verifies the installer digest, runs installation doctor and
+  preflight with an explicit peak estimate, and compares one plan step with
+  its expected one-based position in `installation.toml` and expected outcome.
+  The installer owns all infrastructure access.
+
+Three scenarios require separate opt-ins and a private watched test repository.
+The driver never creates a repository, changes a grant, watch or route, runs
+checkout code or applies an installation plan.
+
+1. The owner supplies the repository ID, server slug, marker tool and current
+   `main` head. The driver verifies the caller, sole writer, watch, route,
+   serving revision and initial tool response. Twice it changes only the
+   regular root file `qualification-marker.txt` to a fresh `cliqproof-` marker,
+   stages and commits it, then calls `lore push --wait`. Each receipt must
+   identify the exact repository, branch and local commit. The wait result must
+   report that revision as applied and serving, with a ready sandbox and no
+   failure. Its Factory inventory instance status carries no repository watch
+   field. If the watch field is present it must match the verified watch.
+   Independent MCP calls to `console__status` and the marker tool must confirm
+   the applied revision, ready sandbox, serving revision and new marker. The
+   full `console__status` result must also report the exact healthy repository
+   watch. Factory inventory checks before and after each push establish the
+   unchanged watch and caller route. Read-only observations can be retried
+   briefly. A push is never replayed. On a wait failure the report preserves
+   the acknowledged receipt and any `push_completed` outcome.
+2. A second caller must have a direct reader grant and the matching native
+   identity. Both writing scenarios require the selected fixture server and a
+   regular `openshell/run` with execute permission on Unix. The reader commits
+   a local marker and attempts one push. Only native authorization refusal
+   qualifies. A fresh clone must still have the original head and file manifest.
+3. After the owner removes the grant outside the driver, the same authenticated
+   caller must see the repository disappear from the catalog and receive
+   matching denials through the CLI and the underlying MCP tool.
+
+The live tests are ignored by default. Deterministic tests check the manifest,
+fixture authority, receipts, serving results, markers and error classification.
+
 ## Use-Case Tests
 
 `tests/use_cases.rs` gives a chat model a request a person would make and checks what

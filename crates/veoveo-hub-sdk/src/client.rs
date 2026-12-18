@@ -413,6 +413,7 @@ impl HubClient {
             name,
             arguments,
             timeout: None,
+            on_task: None,
         }
     }
 
@@ -1039,9 +1040,17 @@ pub struct CallByName {
     name: HubToolName,
     arguments: JsonObject,
     timeout: Option<Duration>,
+    on_task: Option<Box<dyn FnOnce(&str) + Send>>,
 }
 
 impl CallByName {
+    /// Observe the identifier of a Task as soon as the server acknowledges it,
+    /// before waiting for its result. A timeout does not cancel or replay the Task.
+    pub fn on_task(mut self, observe: impl FnOnce(&str) + Send + 'static) -> Self {
+        self.on_task = Some(Box::new(observe));
+        self
+    }
+
     /// Fails the call with [`CallError::Timeout`] when no result arrives in time,
     /// including the time its Task runs.
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -1060,6 +1069,7 @@ impl IntoFuture for CallByName {
             name,
             arguments,
             timeout,
+            on_task,
         } = self;
         let call = async move {
             let provider = name
@@ -1079,6 +1089,9 @@ impl IntoFuture for CallByName {
             match answer {
                 (_, CallToolResponse::Complete(result)) => Ok(result),
                 (connection, CallToolResponse::Task(created)) => {
+                    if let Some(observe) = on_task {
+                        observe(&created.task.task_id);
+                    }
                     task_result(&connection, &created.task.task_id).await
                 }
                 (_, CallToolResponse::InputRequired(_)) => Err(CallError::InputRequired),

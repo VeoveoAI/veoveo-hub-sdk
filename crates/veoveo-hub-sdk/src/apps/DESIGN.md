@@ -12,7 +12,7 @@ rules.
 | [Model Context Protocol](https://modelcontextprotocol.io/specification/) | App discovery and invocation remain ordinary MCP resource, tool and Task traffic, version `2026-07-28`, through the Hub. |
 | MCP Apps SEP-1865 / `ext-apps` | Version `2026-01-26`: `ui://` resources, `text/html;profile=mcp-app`, tool-to-app metadata, host context and display modes, lifecycle notifications, the `postMessage` bridge, and for a web host the sandbox proxy on an origin different from the host's. Where the specification provides a mechanism, the contract uses it and adds no metadata. |
 | Forwarded MCP methods | MCP Apps `2026-01-26` lists `tools/call`, `resources/read`, `notifications/message` and `ping` for a view, and lets a host forward any other message whose method does not start with `ui/`. This host forwards the Tasks methods and `subscriptions/listen` of MCP `2026-07-28` and answers `resources/list`, and passes the server's own `notifications/subscriptions/acknowledged` and `notifications/resources/updated` back to the view unchanged. Nothing is added to the `ui/` namespace. |
-| Veoveo internal App navigation adapter | Repository-owned `ui/open-link` profile: a URL of the App's own server's app origin opens top-level; an exact `ui://` target navigates only when it is in the caller-visible App catalog. Other targets fail closed. |
+| Veoveo internal App navigation adapter | The repository's `ui/open-link` profile admits a URL of the App's own registered origin, a Computer program under `/computer/apps/`, a file page under `/view/`, or a canonical App path under `/apps/` on the Hub's public host for top-level navigation. Direct-entry App paths resolve from the caller-visible admitted App catalog. Other targets fail closed. |
 | MCP Tasks extension `io.modelcontextprotocol/tasks` | Version `2026-07-28`. App-started durable work keeps the lifecycle and ownership rules of an ordinary MCP client. |
 | Owned Apps metadata | The host and server serialize the same `AppExtensionCapability` MIME declaration. `ToolUiMeta`, `ResourceUiMeta` and their nested types expose owner-generated schemas for the adopted upstream profile. |
 | [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/) | Linked tool arguments and structured results use the same canonical schemas exposed outside the app. |
@@ -99,9 +99,10 @@ any host does.
 - **Direct URL.** `/apps/{slug}/{page}` on the Hub's public host opens
   `ui://{slug}/{page}` for the signed-in person, against the branch the person selected
   for that server. The host parses the path into one canonical URI with a typed slug and
-  renders the App only when that exact resource is in the caller-visible catalog. Browser
-  code never derives App authority from the path. A direct URL renders the App with the
-  display mode `fullscreen`.
+  admits the App only when that exact resource is in the caller-visible catalog. Browser
+  code never derives App authority from the path. A self-contained App renders as
+  `fullscreen`. An admitted direct-entry App redirects to its registered origin
+  with the bounded query. Home links directly to the registered origin for that entry.
 - **Sandbox proxy.** The host page and the sandbox proxy have different origins. The proxy
   is the host's own code, the same for every App, and holds no session or data. It creates
   each App's inner frame with `sandbox="allow-scripts"` and never adds
@@ -158,11 +159,13 @@ any host does.
   creates one top-level history entry. The host never loads the App document to
   perform this navigation. The destination independently authenticates the caller
   and checks access to its data. Ordinary Apps keep their framed presentation.
-- **App origins.** A server's app origin, `{slug}.apps.{host}`, carries only that server's
+- **App origins.** A server's app origin, `{slug}.{apps domain}`, carries only that server's
   `authenticated_routes`, behind the permission the server declares for it. The origin is
-  the server's alone: it is never the host page's origin, the proxy's origin or another
-  server's. The host signs the person in and keeps the session in a host-only cookie of
-  the origin; it answers the origin's `/_veoveo/` paths itself, so a server's
+  distinct from the host page's origin, the proxy's origin and other server origins.
+  The apps domain comes from the installation's sandbox origin configuration,
+  customarily `apps.{host}`. Its shared wildcard covers the sandbox proxy and the
+  registered server origins. The host signs the person in and keeps the session in a
+  host-only cookie of the origin; it answers the origin's `/_veoveo/` paths itself, so a server's
   authenticated routes use none there, and it keeps its own cookies, those named
   `__Host-veoveo-app` and `__Host-veoveo-app-state`, from the server in both directions.
   The server's own cookies on its origin pass both ways.

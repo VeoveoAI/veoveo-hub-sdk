@@ -1,11 +1,11 @@
-//! Runtime-independent contract for JSON-LD descriptions of native records.
+//! Runtime-independent contract for native record descriptions and metric tool discovery.
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use veoveo_types::{ResourceTemplateUri, ResourceUri};
 
-use crate::registration::authorization_template::AuthorizationTemplate;
+use crate::{hub::HubToolName, registration::authorization_template::AuthorizationTemplate};
 
 pub const EXTENSION_ID: &str = "ai.veoveo/ontology";
 pub const REVISION: u32 = 1;
@@ -16,6 +16,8 @@ pub const REFERENCED_BY: &str = "http://purl.org/dc/terms/isReferencedBy";
 pub enum OntologyError {
     #[error("unsupported ontology revision or role")]
     Unsupported,
+    #[error("invalid ontology metric runtime or tool binding")]
+    InvalidMetric,
     #[error("ontology templates require distinct, uniquely bound simple path variables")]
     InvalidPair,
     #[error("resource URI does not match its ontology template")]
@@ -61,6 +63,7 @@ pub fn templates_overlap(
 #[serde(rename_all = "camelCase")]
 pub enum OntologyRole {
     Description,
+    Metric,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -70,31 +73,123 @@ pub struct OntologyCapability {
     #[schemars(range(min = 1, max = 1))]
     pub revision: u32,
     #[serde(deserialize_with = "deserialize_roles")]
-    #[schemars(length(min = 1, max = 1))]
+    #[schemars(length(min = 1, max = 2), extend("uniqueItems" = true))]
     pub roles: Vec<OntologyRole>,
 }
 fn deserialize_roles<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<OntologyRole>, D::Error> {
     let roles = Vec::<OntologyRole>::deserialize(deserializer)?;
-    if roles != [OntologyRole::Description] {
+    if !valid_roles(&roles) {
         return Err(serde::de::Error::custom(OntologyError::Unsupported));
     }
     Ok(roles)
 }
+fn valid_roles(roles: &[OntologyRole]) -> bool {
+    match roles {
+        [_] => true,
+        [first, second] => first != second,
+        _ => false,
+    }
+}
 impl OntologyCapability {
+    pub fn new(roles: Vec<OntologyRole>) -> Result<Self, OntologyError> {
+        let capability = Self {
+            revision: REVISION,
+            roles,
+        };
+        capability.validate()?;
+        Ok(capability)
+    }
+
     pub fn description() -> Self {
         Self {
             revision: REVISION,
             roles: vec![OntologyRole::Description],
         }
     }
+
     pub fn validate(&self) -> Result<(), OntologyError> {
-        if *self == Self::description() {
+        if self.revision == REVISION && valid_roles(&self.roles) {
             Ok(())
         } else {
             Err(OntologyError::Unsupported)
         }
+    }
+}
+
+/// Discriminant of a revision 1 metric tool marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum OntologyMetricRole {
+    Metric,
+}
+
+/// One typed metric capability, whose names are provider-local or projected
+/// through the same Hub runner. Discovery does not confer access to records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OntologyMetricLink {
+    #[serde(deserialize_with = "deserialize_revision")]
+    #[schemars(range(min = 1, max = 1))]
+    pub revision: u32,
+    pub role: OntologyMetricRole,
+    #[serde(deserialize_with = "deserialize_runtime")]
+    #[schemars(length(min = 1, max = 128), regex(pattern = "^[A-Za-z0-9._-]+$"))]
+    pub runtime: String,
+    pub definition_tool: HubToolName,
+    pub evidence_tool: HubToolName,
+}
+
+fn valid_runtime(runtime: &str) -> bool {
+    !runtime.is_empty()
+        && runtime.len() <= 128
+        && runtime
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn deserialize_runtime<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let runtime = String::deserialize(deserializer)?;
+    if !valid_runtime(&runtime) {
+        return Err(serde::de::Error::custom(OntologyError::InvalidMetric));
+    }
+    Ok(runtime)
+}
+
+impl OntologyMetricLink {
+    pub fn new(
+        runtime: impl Into<String>,
+        definition_tool: HubToolName,
+        evidence_tool: HubToolName,
+    ) -> Result<Self, OntologyError> {
+        let runtime = runtime.into();
+        if !valid_runtime(&runtime) || definition_tool == evidence_tool {
+            return Err(OntologyError::InvalidMetric);
+        }
+        Ok(Self {
+            revision: REVISION,
+            role: OntologyMetricRole::Metric,
+            runtime,
+            definition_tool,
+            evidence_tool,
+        })
+    }
+
+    /// Check all three names, including the tool carrying this marker.
+    /// The caller additionally verifies that they belong to the same admitted provider.
+    pub fn validate(&self, computation_tool: &HubToolName) -> Result<(), OntologyError> {
+        if self.revision != REVISION {
+            return Err(OntologyError::Unsupported);
+        }
+        if !valid_runtime(&self.runtime)
+            || self.definition_tool == self.evidence_tool
+            || computation_tool == &self.definition_tool
+            || computation_tool == &self.evidence_tool
+        {
+            return Err(OntologyError::InvalidMetric);
+        }
+        Ok(())
     }
 }
 

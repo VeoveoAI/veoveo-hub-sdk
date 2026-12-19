@@ -543,8 +543,8 @@ supplies three things:
    `ai.veoveo/tool-resource-links` marker names the emitted extension keys so
    the Hub can project their URIs for a linked runner. Other metadata, App
    links, invocation policy and registration remain owned by their routes.
-   The Rhai extension reserves its key for typed registration as described
-   in [Rhai](#rhai).
+   The [Rhai](#rhai) and [ontology](#ontology) extensions reserve their keys
+   for typed registration.
 3. **Optional task support.** A server with durable tasks wraps its
    `DurableTaskService` in `veoveo_hub_sdk::durable_tasks::DurableTasks::tasks_only`. A server
    that also publishes resource changes implements `ResourceSubscriptions` and uses
@@ -1121,11 +1121,18 @@ independent. A file's digest identifies the bytes without granting access.
 
 ## Ontology
 
-The `ai.veoveo/ontology` MCP extension describes a native record by its ordinary
-resource URI. The description role works independently of knowledge search.
-A provider with a registered description pair advertises
-`{"revision":1,"roles":["description"]}` in the extension settings on
-`server/discover`. Without a pair the provider omits this extension.
+The `ai.veoveo/ontology` MCP extension lets a client find the meaning of a
+record and the operations that resolve, compute and check a defined measure.
+Both roles are independent of knowledge search and of each other. The SDK
+derives the extension settings in `server/discover` from typed registrations.
+At revision 1, `roles` lists `description` for a description pair and `metric`
+for a metric tool, once each. A server with neither omits the extension.
+For example a server with both advertises
+`{"revision":1,"roles":["description","metric"]}`. Clients check the
+revision and required role before using the associated metadata. Unknown,
+duplicate or empty roles cannot authorize an interpretation.
+
+### Description role
 
 Register the ordinary template first. The typed `ontology` registration adds
 a distinct description template in the same provider and scheme with the
@@ -1160,8 +1167,34 @@ identifier or arbitrary user metadata is needed. The record URI must agree
 with the paired route at the same variable values. Hub projects local record
 identifiers through the selected runner and preserves other providers' URIs.
 Clients combine records within one installation and preserve its identity
-on export. Revision 1 defines the description role only. A consumer requiring
-another role or revision must decline that operation.
+on export.
+
+### Metric role
+
+Register a computation, its definition resolver and the tool that reads its
+native evidence as three distinct, synchronous tools of the same provider.
+Each tool uses a read permission or an authenticated policy.
+The SDK binds the three typed request contracts and the supported OKF
+runtime at setup. Missing, mismatched, repeated or Task-backed registrations
+fail setup. No second route or permissions table is needed.
+
+In `tools/list` the computation carries `_meta["ai.veoveo/ontology"]` with
+`revision` 1, `role` set to `metric`, the nonempty `runtime` identifier and
+the two tool names `definitionTool` and `evidenceTool`. These names are local
+at the provider and projected by the Hub. All three tools must be visible to
+the caller for the link to appear. Each invocation still passes the route's
+own checks. A discovery result grants no permission to open any definition
+or source record.
+
+The runtime identifies the domain's binding of the OKF Attested Computation
+to the three published input and output schemas. The client chooses a
+runtime it understands and uses those schemas to supply an immutable
+definition and typed parameter values. The resolver returns the definition
+and its sources. The computation repeats resolution and returns a receipt
+binding the executed operation to its inputs, evidence, unit and value. A
+trusted consumer reopens the definition and the evidence independently.
+A marker alone cannot attest a result or select executable code. An ordinary
+MCP client can still call a permitted native tool without using this role.
 
 ## Rhai
 

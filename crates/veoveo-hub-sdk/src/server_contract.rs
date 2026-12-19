@@ -227,10 +227,9 @@ impl<C: McpServerContract> McpServerSetup<C> {
         } else {
             extensions.remove(crate::rhai::EXTENSION_ID);
         }
-        if C::Server::routes().has_ontology() {
+        if let Some(capability) = C::Server::routes().ontology_capability() {
             let serde_json::Value::Object(settings) =
-                serde_json::to_value(crate::ontology::OntologyCapability::description())
-                    .expect("ontology capability serializes")
+                serde_json::to_value(capability).expect("ontology capability serializes")
             else {
                 unreachable!("ontology capability is an object");
             };

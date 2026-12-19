@@ -15,7 +15,7 @@ mod sql_confinement;
 #[cfg(feature = "server")]
 pub use knowledge::{SYNTHETIC_SIGNATURE, knowledge, synthetic_media};
 #[cfg(feature = "server")]
-pub use ontology::ontology;
+pub use ontology::{ontology, ontology_metric};
 #[cfg(feature = "server")]
 pub use rhai::rhai;
 pub use sql_confinement::{SqlFinding, SqlProblem, assert_sql_confined, check_sql_confined};

@@ -19,7 +19,8 @@ use veoveo_hub_sdk::{
     },
     ontology::{
         EXTENSION_ID, MIME_TYPE, OntologyCapability, OntologyDescription, OntologyMarker,
-        OntologyReadMarker, REFERENCED_BY, VocabularyIri, templates_overlap,
+        OntologyMetricLink, OntologyReadMarker, OntologyRole, REFERENCED_BY, VocabularyIri,
+        templates_overlap,
     },
     registration::{Access, PermissionDefinition},
     server_contract::{McpServerContract, McpServerSetup},
@@ -224,13 +225,27 @@ enum Scope {}
 enum Permission {
     #[vocabulary(rename = "museum.objects.read")]
     Read,
+    #[vocabulary(rename = "museum.definitions.read")]
+    Definition,
+    #[vocabulary(rename = "museum.evidence.read")]
+    Evidence,
+    #[vocabulary(rename = "museum.objects.write")]
+    Write,
 }
 impl PermissionDefinition for Permission {
     fn resource(self) -> &'static str {
-        "museum.object"
+        match self {
+            Self::Read | Self::Write => "museum.object",
+            Self::Definition => "museum.definition",
+            Self::Evidence => "museum.evidence",
+        }
     }
     fn access(self) -> Access {
-        Access::Read
+        if self == Self::Write {
+            Access::Write
+        } else {
+            Access::Read
+        }
     }
 }
 fn policy() -> RoutePolicy {
@@ -281,6 +296,73 @@ impl ResourceAddress for Address {
 )]
 struct Object {
     name: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[veoveo_hub_sdk::tool(provider = Museum, output = Object, name = "compute")]
+struct Compute {
+    id: String,
+}
+// The fixture can register this same contract as an ordinary read or as a
+// Task; only the ordinary typed route may carry a metric role.
+impl veoveo_hub_sdk::calls::TaskToolCall for Compute {}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[veoveo_hub_sdk::tool(provider = Museum, output = Object, name = "resolve")]
+struct Resolve {
+    id: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[veoveo_hub_sdk::tool(provider = Museum, output = Object, name = "resolve")]
+struct OtherResolve {
+    id: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[veoveo_hub_sdk::tool(provider = Museum, output = Object, name = "evidence")]
+struct Evidence {
+    id: String,
+}
+
+const RUNTIME: &str = "fixture-measure-v1";
+
+fn metric_tools<D: DomainServer>(
+    routes: RoutesBuilder<D>,
+    task: bool,
+    evidence_policy: RoutePolicy,
+) -> RoutesBuilder<D>
+where
+    D::Contract: McpServerContract<Provider = Museum>,
+{
+    let routes = if task {
+        routes.task::<Compute, _, _>("Compute fixture", policy(), |_: D, request, _| async move {
+            Ok(Object { name: request.id })
+        })
+    } else {
+        routes.tool::<Compute, _, _>("Compute fixture", policy(), |_: D, request, _| async move {
+            Ok(Object { name: request.id })
+        })
+    };
+    routes
+        .tool::<Resolve, _, _>(
+            "Resolve fixture definition",
+            RoutePolicy::permission(Permission::Definition).unwrap(),
+            |_: D, request, _| async move { Ok(Object { name: request.id }) },
+        )
+        .tool::<Evidence, _, _>(
+            "Read fixture evidence",
+            evidence_policy,
+            |_: D, request, _| async move { Ok(Object { name: request.id }) },
+        )
+}
+
+fn evidence_policy() -> RoutePolicy {
+    RoutePolicy::permission(Permission::Evidence).unwrap()
 }
 
 #[derive(Clone)]
@@ -460,6 +542,269 @@ fixture!(both, || with_description::<Domain, ReadObject>(
 )
 .knowledge(policy(), Search)
 .build());
+
+fixture!(metric_only, || metric_tools::<Domain>(
+    Routes::builder(RoutePolicy::Authenticated).singleton(
+        ReadObject { id: "guide".into() },
+        ResourceBuilder::new("Fixture guide")
+            .reader(|_: Domain, read: ReadObject, _| async move { Ok(Object { name: read.id }) })
+            .policy(policy())
+            .cache(ReadCache::Private),
+    ),
+    false,
+    evidence_policy()
+)
+.tool_resource_meta::<Compute, ReadObject>("example.org/guide", ReadObject { id: "guide".into() })
+.ontology_metric::<Compute, Resolve, Evidence>(RUNTIME)
+.build());
+fixture!(description_and_metric, || metric_tools::<Domain>(
+    with_description::<Domain, ReadObject>(
+        record_routes::<Domain>(false),
+        policy(),
+        ReadCache::NoStore
+    ),
+    false,
+    evidence_policy(),
+)
+.ontology_metric::<Compute, Resolve, Evidence>(RUNTIME)
+.build());
+
+fn permission_name(permission: Permission) -> PermissionName {
+    PermissionName::parse(permission.as_str()).unwrap()
+}
+
+fn metric_grants() -> [PermissionName; 3] {
+    [
+        grant(),
+        permission_name(Permission::Definition),
+        permission_name(Permission::Evidence),
+    ]
+}
+
+#[test]
+fn revision_one_capabilities_and_metric_marker_have_strict_wire_types() {
+    use veoveo_hub_sdk::hub::HubToolName;
+    let capability_schema =
+        jsonschema::validator_for(&json!(schemars::schema_for!(OntologyCapability))).unwrap();
+    for roles in [
+        json!(["description"]),
+        json!(["metric"]),
+        json!(["description", "metric"]),
+        json!(["metric", "description"]),
+    ] {
+        let value = json!({"revision":1, "roles":roles});
+        let capability: OntologyCapability = serde_json::from_value(value.clone()).unwrap();
+        capability.validate().unwrap();
+        assert!(capability_schema.is_valid(&value));
+    }
+    for roles in [
+        json!([]),
+        json!(["metric", "metric"]),
+        json!(["metric", "other"]),
+    ] {
+        let value = json!({"revision":1,"roles":roles});
+        assert!(serde_json::from_value::<OntologyCapability>(value.clone()).is_err());
+        assert!(!capability_schema.is_valid(&value));
+    }
+    let tool = |name| HubToolName::parse(name).unwrap();
+    let marker = OntologyMetricLink::new(RUNTIME, tool("resolve"), tool("evidence")).unwrap();
+    marker.validate(&tool("compute")).unwrap();
+    assert_eq!(
+        json!(marker),
+        json!({"revision":1,"role":"metric","runtime":RUNTIME,"definitionTool":"resolve","evidenceTool":"evidence"})
+    );
+    let schema =
+        jsonschema::validator_for(&json!(schemars::schema_for!(OntologyMetricLink))).unwrap();
+    assert!(schema.is_valid(&json!(marker)));
+    for (field, replacement) in [
+        ("revision", json!(2)),
+        ("role", json!("description")),
+        ("runtime", json!("")),
+        ("runtime", json!("with space")),
+        ("evidenceTool", json!("not a name")),
+    ] {
+        let mut invalid = json!(marker);
+        invalid[field] = replacement;
+        assert!(serde_json::from_value::<OntologyMetricLink>(invalid).is_err());
+    }
+    let projected = OntologyMetricLink::new(
+        RUNTIME,
+        tool("museum__linked__resolve"),
+        tool("museum__linked__evidence"),
+    )
+    .unwrap();
+    projected
+        .validate(&tool("museum__linked__compute"))
+        .unwrap();
+    assert!(
+        projected
+            .validate(&tool("museum__linked__resolve"))
+            .is_err()
+    );
+    assert!(OntologyMetricLink::new(RUNTIME, tool("resolve"), tool("resolve")).is_err());
+    assert_eq!(
+        OntologyCapability::new(vec![OntologyRole::Metric])
+            .unwrap()
+            .roles,
+        vec![OntologyRole::Metric]
+    );
+}
+
+#[tokio::test]
+async fn metric_discovery_follows_actual_tools_and_all_current_grants() {
+    let caller = metric_only::hub().granting(metric_grants());
+    let discovery = caller.rpc("server/discover", json!({})).await;
+    assert_eq!(
+        discovery["result"]["capabilities"]["extensions"][EXTENSION_ID],
+        json!({"revision":1,"roles":["metric"]})
+    );
+    let marker = veoveo_hub_sdk::testing::ontology_metric(&caller, "compute", RUNTIME).await;
+    for name in [
+        marker.definition_tool.as_str(),
+        marker.evidence_tool.as_str(),
+        "compute",
+    ] {
+        let response = caller
+            .rpc("tools/call", json!({"name":name,"arguments":{"id":"one"}}))
+            .await;
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"name":"one"})
+        );
+    }
+    for missing in [
+        permission_name(Permission::Definition),
+        permission_name(Permission::Evidence),
+    ] {
+        let caller = metric_only::hub().granting(
+            metric_grants()
+                .into_iter()
+                .filter(|permission| permission != &missing),
+        );
+        let listed = caller.rpc("tools/list", json!({})).await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let computation = tools.iter().find(|tool| tool["name"] == "compute").unwrap();
+        assert!(computation["_meta"][EXTENSION_ID].is_null());
+        assert_eq!(
+            computation["_meta"]["example.org/guide"],
+            json!({"resourceUri":"museum://objects/guide"})
+        );
+        assert_eq!(
+            computation["_meta"]["ai.veoveo/tool-resource-links"],
+            json!({"extensions":["example.org/guide"]})
+        );
+        // The allowed native computation remains an ordinary tool.
+        let response = caller
+            .rpc(
+                "tools/call",
+                json!({"name":"compute","arguments":{"id":"one"}}),
+            )
+            .await;
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"name":"one"})
+        );
+    }
+    let no_computation = metric_only::hub()
+        .granting([
+            permission_name(Permission::Definition),
+            permission_name(Permission::Evidence),
+        ])
+        .rpc("tools/list", json!({}))
+        .await;
+    assert!(
+        !no_computation["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "compute")
+    );
+    let both = description_and_metric::hub().granting(metric_grants());
+    let discovery = both.rpc("server/discover", json!({})).await;
+    assert_eq!(
+        discovery["result"]["capabilities"]["extensions"][EXTENSION_ID],
+        json!({"revision":1,"roles":["description","metric"]})
+    );
+    veoveo_hub_sdk::testing::ontology_metric(&both, "compute", RUNTIME).await;
+    assert_eq!(
+        json!(veoveo_hub_sdk::testing::ontology(&both, RECORD, &uri("museum://objects/one")).await),
+        document("one")
+    );
+}
+
+#[test]
+#[should_panic(expected = "metric tools must be registered")]
+fn missing_metric_tools_are_refused() {
+    let _ = Routes::<metric_only::Domain>::builder(RoutePolicy::Authenticated)
+        .ontology_metric::<Compute, Resolve, Evidence>(RUNTIME);
+}
+
+#[test]
+#[should_panic(expected = "invalid ontology metric binding")]
+fn self_linked_metric_tools_are_refused() {
+    let _ = metric_tools::<metric_only::Domain>(
+        Routes::builder(RoutePolicy::Authenticated),
+        false,
+        evidence_policy(),
+    )
+    .ontology_metric::<Compute, Compute, Evidence>(RUNTIME);
+}
+
+#[test]
+#[should_panic(expected = "metric tools must match their registered contracts")]
+fn a_metric_binding_cannot_substitute_an_unregistered_type() {
+    let _ = metric_tools::<metric_only::Domain>(
+        Routes::builder(RoutePolicy::Authenticated),
+        false,
+        evidence_policy(),
+    )
+    .ontology_metric::<Compute, OtherResolve, Evidence>(RUNTIME);
+}
+
+#[test]
+#[should_panic(expected = "metric tools must be synchronous read tools")]
+fn a_task_cannot_be_registered_as_a_metric_tool() {
+    let _ = metric_tools::<metric_only::Domain>(
+        Routes::builder(RoutePolicy::Authenticated),
+        true,
+        evidence_policy(),
+    )
+    .ontology_metric::<Compute, Resolve, Evidence>(RUNTIME);
+}
+
+#[test]
+#[should_panic(expected = "metric tools must be synchronous read tools")]
+fn a_write_tool_cannot_be_registered_as_metric_evidence() {
+    let _ = metric_tools::<metric_only::Domain>(
+        Routes::builder(RoutePolicy::Authenticated),
+        false,
+        RoutePolicy::permission(Permission::Write).unwrap(),
+    )
+    .ontology_metric::<Compute, Resolve, Evidence>(RUNTIME);
+}
+
+#[test]
+#[should_panic(expected = "a computation has one metric binding")]
+fn a_repeated_metric_registration_is_refused() {
+    let _ = metric_tools::<metric_only::Domain>(
+        Routes::builder(RoutePolicy::Authenticated),
+        false,
+        evidence_policy(),
+    )
+    .ontology_metric::<Compute, Resolve, Evidence>(RUNTIME)
+    .ontology_metric::<Compute, Resolve, Evidence>(RUNTIME);
+}
+
+#[test]
+#[should_panic(expected = "the ontology extension requires typed ontology registration")]
+fn an_untyped_ontology_resource_link_is_refused() {
+    let _ = metric_tools::<metric_only::Domain>(
+        Routes::builder(RoutePolicy::Authenticated),
+        false,
+        evidence_policy(),
+    )
+    .tool_resource_meta::<Compute, ReadObject>(EXTENSION_ID, ReadObject { id: "one".into() });
+}
 
 #[tokio::test]
 async fn the_ontology_pair_is_discoverable_independently_of_knowledge_search() {

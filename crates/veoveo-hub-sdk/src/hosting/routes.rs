@@ -352,6 +352,7 @@ struct ToolRoute<D> {
     task: bool,
     request_type: Option<TypeId>,
     resource_meta: BTreeMap<String, ResourceMetaLink>,
+    metric: Option<crate::ontology::OntologyMetricLink>,
 }
 struct PromptRoute<D> {
     descriptor: Prompt,
@@ -421,8 +422,10 @@ impl<D: DomainServer> Routes<D> {
             .values()
             .any(|route| route.resource_meta.contains_key(crate::rhai::EXTENSION_ID))
     }
-    pub(crate) fn has_ontology(&self) -> bool {
-        self.inner.resources.iter().any(|route| {
+    pub(crate) fn ontology_capability(&self) -> Option<crate::ontology::OntologyCapability> {
+        use crate::ontology::{OntologyCapability, OntologyRole};
+        let mut roles = Vec::new();
+        if self.inner.resources.iter().any(|route| {
             route.template.as_ref().is_some_and(|template| {
                 template
                     .descriptor()
@@ -430,7 +433,18 @@ impl<D: DomainServer> Routes<D> {
                     .as_ref()
                     .is_some_and(|meta| meta.0.contains_key(crate::ontology::EXTENSION_ID))
             })
-        })
+        }) {
+            roles.push(OntologyRole::Description);
+        }
+        if self
+            .inner
+            .tools
+            .values()
+            .any(|route| route.metric.is_some())
+        {
+            roles.push(OntologyRole::Metric);
+        }
+        (!roles.is_empty()).then(|| OntologyCapability::new(roles).expect("derived ontology roles"))
     }
     /// The templates the routes mark as knowledge collections.
     pub(crate) fn marked_templates(&self) -> impl Iterator<Item = &MarkedTemplate> {
@@ -884,6 +898,10 @@ impl<D: DomainServer> RoutesBuilder<D> {
             !extension.eq_ignore_ascii_case(crate::rhai::EXTENSION_ID),
             "the Rhai extension requires typed Rhai registration"
         );
+        assert!(
+            !extension.eq_ignore_ascii_case(crate::ontology::EXTENSION_ID),
+            "the ontology extension requires typed ontology registration"
+        );
         let (uri, resource) = self.resource_meta_target(&read);
         let policy = resource.policy.clone();
         let route = self
@@ -977,6 +995,51 @@ impl<D: DomainServer> RoutesBuilder<D> {
                 )
                 .is_none(),
             "a tool links one Rhai context"
+        );
+        self
+    }
+
+    /// Associate a synchronous computation with a definition resolver and
+    /// native evidence reader. Register all three ordinary typed read tools first.
+    pub fn ontology_metric<C, R, E>(mut self, runtime: &str) -> Self
+    where
+        C: ToolCall<Provider = <D::Contract as McpServerContract>::Provider>,
+        R: ToolCall<Provider = <D::Contract as McpServerContract>::Provider>,
+        E: ToolCall<Provider = <D::Contract as McpServerContract>::Provider>,
+    {
+        use crate::{hub::HubToolName, ontology::OntologyMetricLink};
+        let name = |name| HubToolName::parse(name).expect("valid metric tool name");
+        let marker = OntologyMetricLink::new(runtime, name(R::TOOL), name(E::TOOL))
+            .and_then(|marker| {
+                marker.validate(&name(C::TOOL))?;
+                Ok(marker)
+            })
+            .expect("invalid ontology metric binding");
+        for (tool, request) in [
+            (C::TOOL, TypeId::of::<C>()),
+            (R::TOOL, TypeId::of::<R>()),
+            (E::TOOL, TypeId::of::<E>()),
+        ] {
+            let route = self
+                .tools
+                .get(tool)
+                .expect("metric tools must be registered");
+            assert_eq!(
+                route.request_type,
+                Some(request),
+                "metric tools must match their registered contracts"
+            );
+            assert!(
+                !route.task
+                    && !matches!(&route.policy, RoutePolicy::Permission(permission)
+                    if permission.access != crate::registration::Access::Read),
+                "metric tools must be synchronous read tools"
+            );
+        }
+        let route = self.tools.get_mut(C::TOOL).expect("registered computation");
+        assert!(
+            route.metric.replace(marker).is_none(),
+            "a computation has one metric binding"
         );
         self
     }
@@ -1272,6 +1335,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         task,
                         request_type: Some(TypeId::of::<R>()),
                         resource_meta: BTreeMap::new(),
+                        metric: None,
                     }
                 )
                 .is_none(),
@@ -1328,6 +1392,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         task: false,
                         request_type: None,
                         resource_meta: BTreeMap::new(),
+                        metric: None,
                     }
                 )
                 .is_none(),
@@ -1381,6 +1446,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         task: false,
                         request_type: None,
                         resource_meta: BTreeMap::new(),
+                        metric: None,
                     }
                 )
                 .is_none(),
@@ -1776,6 +1842,25 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         serde_json::to_value(ToolResourceLinks { extensions })
                             .expect("typed resource marker serializes"),
                     );
+                }
+                if let Some(marker) = &route.metric {
+                    let visible =
+                        [&marker.definition_tool, &marker.evidence_tool]
+                            .iter()
+                            .all(|name| {
+                                self.tools
+                                    .get(name.as_str())
+                                    .expect("registered metric tool")
+                                    .policy
+                                    .check(context)
+                                    .is_ok()
+                            });
+                    if visible {
+                        tool.meta.get_or_insert_with(MetaObject::new).insert(
+                            crate::ontology::EXTENSION_ID.to_owned(),
+                            serde_json::to_value(marker).expect("typed metric link serializes"),
+                        );
+                    }
                 }
                 tool
             })

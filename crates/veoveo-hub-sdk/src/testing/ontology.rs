@@ -5,9 +5,10 @@ use veoveo_types::{ResourceTemplateUri, ResourceUri};
 use super::list;
 use crate::{
     hosting::testing::TestHub,
+    hub::HubToolName,
     ontology::{
         EXTENSION_ID, MIME_TYPE, OntologyCapability, OntologyDescription, OntologyMarker,
-        OntologyReadMarker,
+        OntologyMetricLink, OntologyReadMarker, OntologyRole,
     },
 };
 
@@ -27,6 +28,7 @@ pub async fn ontology(
     capability
         .validate()
         .expect("supported ontology capability");
+    assert!(capability.roles.contains(&OntologyRole::Description));
 
     let record_template = ResourceTemplateUri::new(record_template).expect("native template");
     let templates = list(hub, "resources/templates/list", "resourceTemplates").await;
@@ -89,4 +91,56 @@ fn listed_template<'a>(templates: &'a [Value], uri: &ResourceTemplateUri) -> &'a
     let template = matches.next().expect("template is discoverable");
     assert!(matches.next().is_none(), "template is unique");
     template
+}
+
+/// Discover the metric runtime's three synchronous tools through ordinary
+/// paged MCP discovery. Native provider tests supply their own valid parameters
+/// and exercise the inputs and outputs through the returned tool links.
+pub async fn ontology_metric(
+    hub: &TestHub,
+    computation_tool: &str,
+    runtime: &str,
+) -> OntologyMetricLink {
+    let discovery = hub.rpc("server/discover", json!({})).await;
+    let capability: OntologyCapability = serde_json::from_value(
+        discovery["result"]["capabilities"]["extensions"][EXTENSION_ID].clone(),
+    )
+    .expect("the provider declares an ontology capability");
+    capability
+        .validate()
+        .expect("supported ontology capability");
+    assert!(capability.roles.contains(&OntologyRole::Metric));
+    let tools = list(hub, "tools/list", "tools").await;
+    let computation = named_metric_tool(&tools, computation_tool);
+    let marker_value = &computation["_meta"][EXTENSION_ID];
+    let checker = jsonschema::validator_for(&json!(schemars::schema_for!(OntologyMetricLink)))
+        .expect("the metric link schema");
+    assert!(checker.is_valid(marker_value));
+    let marker: OntologyMetricLink = serde_json::from_value(marker_value.clone())
+        .expect("the computation has a typed metric link");
+    marker
+        .validate(&HubToolName::parse(computation_tool).unwrap())
+        .expect("three distinct tools");
+    assert_eq!(marker.runtime, runtime);
+    for tool in [
+        computation,
+        named_metric_tool(&tools, marker.definition_tool.as_str()),
+        named_metric_tool(&tools, marker.evidence_tool.as_str()),
+    ] {
+        assert!(
+            tool["execution"]["taskSupport"].is_null()
+                || tool["execution"]["taskSupport"] == "forbidden"
+        );
+        for schema in ["inputSchema", "outputSchema"] {
+            jsonschema::validator_for(&tool[schema]).expect("a published tool schema");
+        }
+    }
+    marker
+}
+
+fn named_metric_tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+    let mut matches = tools.iter().filter(|tool| tool["name"] == name);
+    let tool = matches.next().expect("metric tool is discoverable");
+    assert!(matches.next().is_none(), "metric tool name is unique");
+    tool
 }

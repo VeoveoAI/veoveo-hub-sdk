@@ -290,6 +290,7 @@ fn results_hold_at_most_20_hits_in_rank_order() {
     let hit = |index: usize| KnowledgeHit {
         uri: ResourceUri::new(format!("time://events/{index}")).unwrap(),
         collection: KnowledgeCollection::parse("time.events").unwrap(),
+        types: KnowledgeTypes::default(),
         title: format!("Event {index}"),
         snippet: Snippet::new("An event"),
         modified_at: (index == 0).then(|| "2026-11-03T10:00:00Z".parse().unwrap()),
@@ -438,4 +439,35 @@ fn closed_objects(schema: &Value, pointer: String, found: &mut Vec<(String, bool
         }
         _ => {}
     }
+}
+
+#[test]
+fn exact_type_selection_is_bounded_unique_and_requires_an_intersection() {
+    let a = "https://example.test/types/A";
+    let b = "https://example.test/types/B";
+    let request =
+        |types: Vec<&str>| query(json!({"parts":[{"type":"text","text":"query"}],"types":types}));
+    let selected = request(vec![a]).unwrap();
+    let types = |values: Vec<&str>| {
+        KnowledgeTypes::new(
+            values
+                .into_iter()
+                .map(|value| VocabularyIri::new(value).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    };
+    assert!(selected.matches_types(&types(vec![a, b])));
+    assert!(!selected.matches_types(&types(vec![b])));
+    assert!(!selected.matches_types(&KnowledgeTypes::default()));
+    assert!(
+        request(vec![])
+            .unwrap()
+            .matches_types(&KnowledgeTypes::default())
+    );
+    assert!(request(vec![a, a]).is_err());
+    assert!(request(vec!["A"]).is_err());
+    assert!(request(vec!["https://example.test/types/A?token=x"]).is_err());
+    assert!(query(json!({"parts":[{"type":"text","text":"query"}],"types":(0..17).map(|i| format!("https://example.test/types/{i}")).collect::<Vec<_>>()})).is_err());
+    assert_eq!(serde_json::to_value(selected).unwrap()["types"], json!([a]));
 }

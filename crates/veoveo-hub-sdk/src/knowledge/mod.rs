@@ -22,6 +22,7 @@
 //! `Embedder`, in the `client` feature.
 use std::{borrow::Cow, fmt};
 
+use crate::ontology::VocabularyIri;
 use chrono::{DateTime, Utc};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -37,6 +38,8 @@ mod media;
 mod pg;
 #[cfg(feature = "server")]
 mod search;
+#[cfg(feature = "server")]
+mod snapshot;
 
 #[cfg(feature = "server")]
 pub use caller::{KnowledgeCaller, KnowledgeCallerError};
@@ -66,6 +69,11 @@ pub use search::{
 };
 #[cfg(feature = "server")]
 pub(crate) use search::{INVALID_QUERY, MarkedTemplate, answer, descriptor, mark};
+#[cfg(feature = "server")]
+pub use snapshot::{
+    MAX_SNAPSHOT_DIMENSIONS, MAX_SNAPSHOT_DOCUMENT_BYTES, MAX_SNAPSHOT_RECORDS,
+    MAX_SNAPSHOT_TEXT_BYTES, SnapshotDocument, SnapshotError, rank_snapshot,
+};
 
 /// The extension a server declares in `server/discover` exactly when it searches a
 /// marked collection, and the `_meta` key of each template's [`CollectionMarker`].
@@ -80,6 +88,8 @@ pub const DEFAULT_LIMIT: u32 = 10;
 pub const MAX_SNIPPET_CHARS: usize = 320;
 /// The most collections a query names.
 pub const MAX_QUERY_COLLECTIONS: usize = 16;
+/// The maximum number of distinct declared vocabulary types in a selection or hit.
+pub const MAX_TYPES: usize = 16;
 
 /// How many hits a query asks for: 1 to [`MAX_HITS`].
 pub type KnowledgeLimit = PageSize<MAX_HITS>;
@@ -191,6 +201,9 @@ pub struct KnowledgeQuery {
     /// one when empty or omitted.
     #[serde(default, skip_serializing_if = "CollectionSelection::is_empty")]
     pub collections: CollectionSelection,
+    /// Match any of these exact declared vocabulary types, or all when empty.
+    #[serde(default, skip_serializing_if = "KnowledgeTypes::is_empty")]
+    pub types: KnowledgeTypes,
     /// At most this many hits, 1 to 20.
     #[serde(default = "default_limit")]
     pub limit: KnowledgeLimit,
@@ -206,6 +219,7 @@ impl KnowledgeQuery {
         Self {
             parts,
             collections: CollectionSelection::default(),
+            types: KnowledgeTypes::default(),
             limit: default_limit(),
         }
     }
@@ -213,6 +227,9 @@ impl KnowledgeQuery {
     /// Whether the query lets `collection` answer: it names none, or names it.
     pub fn searches(&self, collection: &KnowledgeCollection) -> bool {
         self.collections.is_empty() || self.collections.contains(collection)
+    }
+    pub fn matches_types(&self, declared: &KnowledgeTypes) -> bool {
+        self.types.matches(declared)
     }
 }
 
@@ -298,6 +315,61 @@ impl JsonSchema for CollectionSelection {
     }
 }
 
+/// A bounded, unique list of exact vocabulary IRIs. Search matches any
+/// intersection with a record's authorized types.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<VocabularyIri>", into = "Vec<VocabularyIri>")]
+pub struct KnowledgeTypes(Vec<VocabularyIri>);
+impl KnowledgeTypes {
+    pub fn new(types: Vec<VocabularyIri>) -> Result<Self, KnowledgeValueError> {
+        if types.len() > MAX_TYPES
+            || types
+                .iter()
+                .enumerate()
+                .any(|(index, value)| types[..index].contains(value))
+        {
+            return Err(KnowledgeValueError::new(
+                "at most 16 distinct vocabulary types are admitted",
+            ));
+        }
+        Ok(Self(types))
+    }
+    pub fn as_slice(&self) -> &[VocabularyIri] {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn matches(&self, declared: &Self) -> bool {
+        self.is_empty() || self.0.iter().any(|term| declared.0.contains(term))
+    }
+    pub fn same_types(&self, declared: &Self) -> bool {
+        self.0.len() == declared.0.len() && self.0.iter().all(|term| declared.0.contains(term))
+    }
+}
+impl TryFrom<Vec<VocabularyIri>> for KnowledgeTypes {
+    type Error = KnowledgeValueError;
+    fn try_from(types: Vec<VocabularyIri>) -> Result<Self, Self::Error> {
+        Self::new(types)
+    }
+}
+impl From<KnowledgeTypes> for Vec<VocabularyIri> {
+    fn from(types: KnowledgeTypes) -> Self {
+        types.0
+    }
+}
+impl JsonSchema for KnowledgeTypes {
+    fn schema_name() -> Cow<'static, str> {
+        "KnowledgeTypes".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type":"array","items":generator.subschema_for::<VocabularyIri>(),"maxItems":MAX_TYPES,"uniqueItems":true})
+    }
+}
+
 /// A hit's excerpt of its record: at most [`MAX_SNIPPET_CHARS`] characters.
 /// [`Snippet::new`] trims longer text; a received snippet that is longer is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -359,10 +431,47 @@ impl fmt::Display for Snippet {
 pub struct KnowledgeHit {
     pub uri: ResourceUri,
     pub collection: KnowledgeCollection,
+    pub types: KnowledgeTypes,
     pub title: String,
     pub snippet: Snippet,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeResultLayout {
+    Hits,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeResultMarker {
+    #[serde(deserialize_with = "knowledge_revision")]
+    #[schemars(range(min = 1, max = 1))]
+    pub revision: u32,
+    pub layout: KnowledgeResultLayout,
+}
+fn knowledge_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let revision = u32::deserialize(deserializer)?;
+    if revision != 1 {
+        return Err(serde::de::Error::custom(
+            "unsupported knowledge result revision",
+        ));
+    }
+    Ok(revision)
+}
+impl Default for KnowledgeResultMarker {
+    fn default() -> Self {
+        Self {
+            revision: 1,
+            layout: KnowledgeResultLayout::Hits,
+        }
+    }
+}
+impl KnowledgeResultMarker {
+    pub fn validate(&self) -> bool {
+        self.revision == 1
+    }
 }
 
 /// The output of `search_knowledge`: at most [`MAX_HITS`] hits in rank order.

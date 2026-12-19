@@ -7,6 +7,11 @@ use veoveo_types::{ResourceTemplateUri, ResourceUri};
 
 use crate::{hub::HubToolName, registration::authorization_template::AuthorizationTemplate};
 
+mod shape;
+mod traversal;
+pub use shape::*;
+pub use traversal::*;
+
 pub const EXTENSION_ID: &str = "ai.veoveo/ontology";
 pub const REVISION: u32 = 1;
 pub const MIME_TYPE: &str = "application/ld+json";
@@ -18,7 +23,7 @@ pub enum OntologyError {
     Unsupported,
     #[error("invalid ontology metric runtime or tool binding")]
     InvalidMetric,
-    #[error("ontology templates require distinct, uniquely bound simple path variables")]
+    #[error("ontology templates require distinct, uniquely bound whole path variables")]
     InvalidPair,
     #[error("resource URI does not match its ontology template")]
     AddressMismatch,
@@ -34,6 +39,14 @@ pub enum OntologyError {
     EmptyRelationship,
     #[error("ontology subject does not name its paired record")]
     SubjectMismatch,
+    #[error("invalid ontology shape")]
+    InvalidShape,
+    #[error("ontology description differs from the declared shape")]
+    ShapeMismatch,
+    #[error("invalid ontology query or result")]
+    InvalidResult,
+    #[error("invalid ontology action or tool binding")]
+    InvalidAction,
 }
 
 fn deserialize_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
@@ -45,25 +58,30 @@ fn deserialize_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u3
 }
 
 /// Check whether an ontology record or description template can overlap another
-/// native resource template. The second template may include a terminal reserved
-/// tail or optional query expansion. An unsupported template fails admission.
+/// native resource template, including reserved tails and optional query expansion.
+/// An unsupported template fails admission.
 pub fn templates_overlap(
-    scalar: &ResourceTemplateUri,
+    pair: &ResourceTemplateUri,
     other: &ResourceTemplateUri,
 ) -> Result<bool, OntologyError> {
-    let source = AuthorizationTemplate::parse(scalar).ok_or(OntologyError::InvalidPair)?;
+    let source = AuthorizationTemplate::parse(pair).ok_or(OntologyError::InvalidPair)?;
     source
-        .plain_scalar_variables(scalar)
+        .pair_variables(pair)
         .ok_or(OntologyError::InvalidPair)?;
     let other = AuthorizationTemplate::parse(other).ok_or(OntologyError::InvalidPair)?;
-    Ok(source.plain_scalar_overlaps(&other))
+    Ok(source.pair_overlaps(&other))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum OntologyRole {
     Description,
     Metric,
+    Concept,
+    Relationships,
+    Actions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -73,7 +91,7 @@ pub struct OntologyCapability {
     #[schemars(range(min = 1, max = 1))]
     pub revision: u32,
     #[serde(deserialize_with = "deserialize_roles")]
-    #[schemars(length(min = 1, max = 2), extend("uniqueItems" = true))]
+    #[schemars(length(min = 1, max = 5), extend("uniqueItems" = true))]
     pub roles: Vec<OntologyRole>,
 }
 fn deserialize_roles<'de, D: Deserializer<'de>>(
@@ -86,11 +104,12 @@ fn deserialize_roles<'de, D: Deserializer<'de>>(
     Ok(roles)
 }
 fn valid_roles(roles: &[OntologyRole]) -> bool {
-    match roles {
-        [_] => true,
-        [first, second] => first != second,
-        _ => false,
-    }
+    !roles.is_empty()
+        && roles.len() <= 5
+        && roles
+            .iter()
+            .enumerate()
+            .all(|(index, role)| !roles[..index].contains(role))
 }
 impl OntologyCapability {
     pub fn new(roles: Vec<OntologyRole>) -> Result<Self, OntologyError> {
@@ -203,6 +222,8 @@ pub struct OntologyMarker {
     pub revision: u32,
     pub description_template: ResourceTemplateUri,
     pub bindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<OntologyShape>,
 }
 impl OntologyMarker {
     pub fn new(
@@ -213,27 +234,46 @@ impl OntologyMarker {
         let description = AuthorizationTemplate::parse(&description_template)
             .ok_or(OntologyError::InvalidPair)?;
         let variables = source
-            .plain_scalar_variables(record)
+            .pair_variables(record)
             .ok_or(OntologyError::InvalidPair)?;
         let description_variables = description
-            .plain_scalar_variables(&description_template)
+            .pair_variables(&description_template)
             .ok_or(OntologyError::InvalidPair)?;
         if !native_scheme(source.scheme())
             || source.scheme() != description.scheme()
             || variables != description_variables
-            || source.plain_scalar_overlaps(&description)
+            || source.pair_overlaps(&description)
+            || description.pair_overlaps(&source)
         {
             return Err(OntologyError::InvalidPair);
         }
         let bindings = variables
-            .iter()
+            .keys()
             .map(|name| ((*name).to_owned(), (*name).to_owned()))
             .collect();
         Ok(Self {
             revision: REVISION,
             description_template,
             bindings,
+            shape: None,
         })
+    }
+
+    pub fn with_shape(mut self, shape: OntologyShape) -> Self {
+        self.shape = Some(shape);
+        self
+    }
+
+    pub fn check_description(
+        &self,
+        description: &OntologyDescription,
+        expected: &ResourceUri,
+    ) -> Result<(), OntologyError> {
+        description.check_subject(expected)?;
+        if let Some(shape) = &self.shape {
+            shape.check_description(description)?;
+        }
+        Ok(())
     }
 
     pub fn validate(&self, record: &ResourceTemplateUri) -> Result<(), OntologyError> {
@@ -241,6 +281,9 @@ impl OntologyMarker {
             return Err(OntologyError::Unsupported);
         }
         let expected = Self::new(record, self.description_template.clone())?;
+        if let Some(shape) = &self.shape {
+            veoveo_types::Check::check(shape.get())?;
+        }
         if self.bindings == expected.bindings {
             Ok(())
         } else {
@@ -255,11 +298,20 @@ impl OntologyMarker {
     ) -> Result<ResourceUri, OntologyError> {
         self.validate(record)?;
         let variables = AuthorizationTemplate::parse(record)
-            .and_then(|source| source.plain_scalar_values(record, record_uri))
+            .and_then(|source| source.pair_values(record, record_uri))
             .ok_or(OntologyError::AddressMismatch)?;
-        self.description_template
+        let expanded = self
+            .description_template
             .expand_scalars(&variables)
-            .map_err(|_| OntologyError::AddressMismatch)
+            .map_err(|_| OntologyError::AddressMismatch)?;
+        if AuthorizationTemplate::parse(&self.description_template)
+            .and_then(|target| target.pair_values(&self.description_template, &expanded))
+            .as_ref()
+            != Some(&variables)
+        {
+            return Err(OntologyError::AddressMismatch);
+        }
+        Ok(expanded)
     }
 
     pub fn record_uri(
@@ -270,12 +322,20 @@ impl OntologyMarker {
         self.validate(record)?;
         let variables = AuthorizationTemplate::parse(&self.description_template)
             .and_then(|description| {
-                description.plain_scalar_values(&self.description_template, description_uri)
+                description.pair_values(&self.description_template, description_uri)
             })
             .ok_or(OntologyError::AddressMismatch)?;
-        record
+        let expanded = record
             .expand_scalars(&variables)
-            .map_err(|_| OntologyError::AddressMismatch)
+            .map_err(|_| OntologyError::AddressMismatch)?;
+        if AuthorizationTemplate::parse(record)
+            .and_then(|source| source.pair_values(record, &expanded))
+            .as_ref()
+            != Some(&variables)
+        {
+            return Err(OntologyError::AddressMismatch);
+        }
+        Ok(expanded)
     }
 }
 
@@ -335,7 +395,7 @@ impl From<VocabularyIri> for String {
     }
 }
 
-fn native_scheme(scheme: &str) -> bool {
+pub(crate) fn native_scheme(scheme: &str) -> bool {
     !matches!(
         scheme,
         "http" | "https" | "ui" | "skill" | "file" | "ftp" | "ws" | "wss"

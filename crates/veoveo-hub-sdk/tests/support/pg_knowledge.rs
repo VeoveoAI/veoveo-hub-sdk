@@ -258,6 +258,13 @@ impl PgKnowledgeSource<ShopDomain> for Items {
     fn collection(&self) -> KnowledgeCollection {
         collection("shop.items")
     }
+    fn types(&self) -> veoveo_hub_sdk::knowledge::KnowledgeTypes {
+        veoveo_hub_sdk::knowledge::KnowledgeTypes::new(vec![
+            veoveo_hub_sdk::ontology::VocabularyIri::new("https://example.test/types/Item")
+                .unwrap(),
+        ])
+        .unwrap()
+    }
     fn table(&self) -> PgKnowledgeTable {
         PgKnowledgeTable::new("item", "item_id", "item_readable").unwrap()
     }
@@ -284,6 +291,7 @@ impl PgKnowledgeSource<ShopDomain> for Items {
                     .map(|(id, name)| KnowledgeHit {
                         uri: ResourceUri::new(format!("shop://items/{id}")).unwrap(),
                         collection: collection("shop.items"),
+                        types: self.types(),
                         title: name.clone(),
                         snippet: Snippet::new(name.clone()),
                         modified_at: None,
@@ -321,6 +329,13 @@ impl PgKnowledgeSource<ShopDomain> for Notes {
     fn collection(&self) -> KnowledgeCollection {
         collection("shop.notes")
     }
+    fn types(&self) -> veoveo_hub_sdk::knowledge::KnowledgeTypes {
+        veoveo_hub_sdk::knowledge::KnowledgeTypes::new(vec![
+            veoveo_hub_sdk::ontology::VocabularyIri::new("https://example.test/types/Note")
+                .unwrap(),
+        ])
+        .unwrap()
+    }
     fn table(&self) -> PgKnowledgeTable {
         PgKnowledgeTable::new("note", "note_key", "note_readable").unwrap()
     }
@@ -347,6 +362,11 @@ impl PgKnowledgeSource<ShopDomain> for Notes {
                     .map(|(id, body)| KnowledgeHit {
                         uri: ResourceUri::new(format!("shop://notes/{id}")).unwrap(),
                         collection: collection("shop.notes"),
+                        types: if body.contains("mismatch-types") {
+                            veoveo_hub_sdk::knowledge::KnowledgeTypes::default()
+                        } else {
+                            self.types()
+                        },
                         title: body.clone(),
                         snippet: Snippet::new(body.clone()),
                         modified_at: None,

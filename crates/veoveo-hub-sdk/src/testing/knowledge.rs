@@ -167,6 +167,10 @@ async fn search(
         result.is_object() && result["isError"] != true,
         "a {modality:?} query is answered rather than refused: {answer}"
     );
+    let marker: crate::knowledge::KnowledgeResultMarker =
+        serde_json::from_value(result["_meta"][EXTENSION_ID].clone())
+            .expect("typed knowledge result marker");
+    assert!(marker.validate());
     let results: KnowledgeResults = serde_json::from_value(result["structuredContent"].clone())
         .unwrap_or_else(|error| panic!("a {modality:?} query answers KnowledgeResults: {error}"));
     let limit = query.limit.get() as usize;
@@ -207,6 +211,7 @@ async fn search(
             "the hit {} is of a collection the query names",
             hit.uri
         );
+        assert!(query.matches_types(&hit.types));
         let read = hub.rpc("resources/read", json!({"uri": hit.uri})).await;
         assert!(
             read["result"]["contents"]

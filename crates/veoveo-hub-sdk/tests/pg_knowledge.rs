@@ -133,6 +133,25 @@ async fn sources_with_uuid_and_text_keys_fuse_into_one_ranking() {
         .search(json!({"parts":[{"type":"text","text":"lantern"}],"collections":["shop.notes"]}))
         .await;
     assert_eq!(hits(&only_notes), ["shop://notes/note-lantern"]);
+    let typed = shop.search(json!({"parts":[{"type":"text","text":"lantern"}],"types":["https://example.test/types/Note"]})).await;
+    assert_eq!(hits(&typed), ["shop://notes/note-lantern"]);
+    assert_eq!(
+        typed["result"]["structuredContent"]["hits"][0]["types"],
+        json!(["https://example.test/types/Note"])
+    );
+    let disjoint = shop.search(json!({"parts":[{"type":"text","text":"fail-embedding type selection excludes every source"}],"collections":["shop.items"],"types":["https://example.test/types/Note"]})).await;
+    assert!(hits(&disjoint).is_empty());
+    assert!(shop.seen("type selection excludes every source").is_empty());
+    shop.note("bad-type", "mismatch-types lantern", true).await;
+    shop.index_all().await;
+    let mismatch=shop.search(json!({"parts":[{"type":"text","text":"mismatch-types"}],"types":["https://example.test/types/Note"]})).await;
+    assert_eq!(mismatch["error"]["code"], -32603);
+    assert!(
+        mismatch["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source declaration")
+    );
 }
 
 /// One column change on `shop.item`: PostgreSQL 19 refuses to rewrite a table, as a column's new

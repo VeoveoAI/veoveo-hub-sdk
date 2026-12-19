@@ -14,8 +14,9 @@ use rmcp::{
 use veoveo_types::{ResourceTemplateUri, ResourceUri};
 
 use super::{
-    CollectionMarker, CollectionSelection, EXTENSION_ID, KnowledgeCollection, KnowledgeHit,
-    KnowledgeLimit, KnowledgeQuery, KnowledgeResults, MAX_HITS, TOOL,
+    CollectionMarker, CollectionSelection, ContentPart, ContentParts, EXTENSION_ID,
+    KnowledgeCollection, KnowledgeHit, KnowledgeLimit, KnowledgeQuery, KnowledgeResults,
+    KnowledgeTypes, MAX_HITS, TOOL,
 };
 use crate::{
     hosting::{DomainServer, ToolError},
@@ -25,7 +26,7 @@ use crate::{
 /// The description of `search_knowledge`, the same on every server.
 pub const DESCRIPTION: &str = "Search this server's records by meaning and words. The query \
     is 1 to 16 ordered parts, each text or an image, audio or video the caller signed; it \
-    can name the collections to search and the most hits, 1 to 20, 10 by default. Each hit \
+    can name the collections and exact vocabulary types to search and the most hits, 1 to 20, 10 by default. Each hit \
     names a record, which the caller reads through this server.";
 
 /// Why arguments the published schema admits are not a knowledge query. It names the
@@ -33,7 +34,7 @@ pub const DESCRIPTION: &str = "Search this server's records by meaning and words
 pub(crate) const INVALID_QUERY: &str = "the arguments are not a knowledge query: 1 to 16 \
     parts, each text or an image, audio or video whose media type is of its type and whose \
     URL is an absolute https or http URL; at most 16 collections, each named once as \
-    {slug}.{plural}; a limit of 1 to 20";
+    {slug}.{plural}; at most 16 distinct vocabulary types; a limit of 1 to 20";
 
 /// What a search runs with: the server's domain, which holds its state, and the request
 /// it answers, which carries the verified caller and calls other servers for them.
@@ -137,6 +138,7 @@ enum Refusal {
     UnmarkedCollection,
     UnaddressedHit,
     UnnamedCollection,
+    UnmatchedType,
 }
 
 impl fmt::Display for Refusal {
@@ -150,6 +152,7 @@ impl fmt::Display for Refusal {
                 "a knowledge hit's address is not one its collection's template serves"
             }
             Self::UnnamedCollection => "a knowledge hit's collection is not one the query names",
+            Self::UnmatchedType => "a knowledge hit does not match the query's declared types",
         })
     }
 }
@@ -176,6 +179,9 @@ fn checked(
         if !query.collections.is_empty() && !query.collections.contains(&hit.collection) {
             return Err(Refusal::UnnamedCollection);
         }
+        if !query.types.matches(&hit.types) {
+            return Err(Refusal::UnmatchedType);
+        }
     }
     KnowledgeResults::new(hits).map_err(|_| Refusal::TooManyHits)
 }
@@ -183,6 +189,7 @@ fn checked(
 /// What the checks keep of a query the search consumes.
 struct Admitted {
     collections: CollectionSelection,
+    types: KnowledgeTypes,
     limit: KnowledgeLimit,
 }
 
@@ -208,6 +215,7 @@ pub(crate) async fn answer<D: DomainServer, S: KnowledgeSearch<D>>(
     }
     let admitted = Admitted {
         collections: query.collections.clone(),
+        types: query.types.clone(),
         limit: query.limit,
     };
     let hits = match search
@@ -233,6 +241,11 @@ fn respond(results: &KnowledgeResults) -> Result<CallToolResult, ErrorData> {
     let value = serde_json::to_value(results)
         .map_err(|_| ErrorData::internal_error("knowledge results serialization failed", None))?;
     let mut result = CallToolResult::structured(value);
+    result.meta.get_or_insert_with(MetaObject::new).insert(
+        EXTENSION_ID.to_owned(),
+        serde_json::to_value(super::KnowledgeResultMarker::default())
+            .expect("typed knowledge result marker"),
+    );
     result.content.extend(results.hits().iter().map(|hit| {
         ContentBlock::resource_link(
             Resource::new(hit.uri.as_str(), hit.title.clone()).with_mime_type("application/json"),
@@ -241,13 +254,25 @@ fn respond(results: &KnowledgeResults) -> Result<CallToolResult, ErrorData> {
     Ok(result)
 }
 
+/// The text of a query: its text parts in order, joined by spaces, when it holds any.
+pub(super) fn query_text(parts: &ContentParts) -> Option<String> {
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!texts.is_empty()).then(|| texts.join(" "))
+}
+
 // A query that names no limit asks for no more than the most hits.
 const _: () = assert!(super::DEFAULT_LIMIT <= MAX_HITS);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::knowledge::{ContentPart, ContentParts, Snippet};
+    use crate::knowledge::Snippet;
 
     fn collection(name: &str) -> KnowledgeCollection {
         KnowledgeCollection::parse(name).unwrap()
@@ -265,6 +290,7 @@ mod tests {
         KnowledgeHit {
             uri: ResourceUri::new(uri).unwrap(),
             collection: collection(name),
+            types: KnowledgeTypes::default(),
             title: "A record".into(),
             snippet: Snippet::new(snippet),
             modified_at: None,
@@ -277,6 +303,7 @@ mod tests {
                 collections.iter().map(|name| collection(name)).collect(),
             )
             .unwrap(),
+            types: KnowledgeTypes::default(),
             limit: KnowledgeLimit::new(limit).unwrap(),
         }
     }

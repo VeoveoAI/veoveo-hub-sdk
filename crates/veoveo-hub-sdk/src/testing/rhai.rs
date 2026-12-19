@@ -78,10 +78,12 @@ pub async fn rhai(
         .expect("the validator publishes its input schema");
     let output = jsonschema::validator_for(&validator["outputSchema"])
         .expect("the validator publishes its output schema");
+    assert!(input.is_valid(&json!({"script":"", "modules":[]})));
     for malformed in [
         json!({}),
         json!({"script": true}),
         json!({"script": "", "extra": false}),
+        json!({"script": "", "modules": [null]}),
     ] {
         assert!(
             !input.is_valid(&malformed),
@@ -114,8 +116,14 @@ pub async fn rhai(
             serde_json::from_value(result.clone()).expect("a typed validation result");
         assert_eq!(validation.valid, expected, "{:?}", validation.diagnostics);
         assert_eq!(validation.diagnostics.is_empty(), expected);
-        for diagnostic in validation.diagnostics {
+        for diagnostic in &validation.diagnostics {
             assert!(!diagnostic.message.trim().is_empty());
+            assert!(
+                diagnostic
+                    .phase
+                    .as_ref()
+                    .is_none_or(|phase| context.profile.phases.contains_key(phase))
+            );
             assert!(diagnostic.line.is_none_or(|line| line > 0));
             assert!(diagnostic.column.is_none_or(|column| column > 0));
         }

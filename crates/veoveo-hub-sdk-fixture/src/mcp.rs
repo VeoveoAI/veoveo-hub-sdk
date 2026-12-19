@@ -123,6 +123,10 @@ impl KnowledgeSearch<ObservatoryMcp> for ReadingSearch {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let types = veoveo_hub_sdk::knowledge::KnowledgeTypes::default();
+        if !query.matches_types(&types) {
+            return Ok(Vec::new());
+        }
         readings()
             .into_iter()
             .filter(|reading| {
@@ -138,6 +142,7 @@ impl KnowledgeSearch<ObservatoryMcp> for ReadingSearch {
                 Ok(KnowledgeHit {
                     uri,
                     collection: reading_knowledge(),
+                    types: types.clone(),
                     title: format!("Reading {}", reading.id.as_str()),
                     snippet: Snippet::new(format!(
                         "{} reads {}",

@@ -5,6 +5,12 @@ use veoveo_types::{ResourceTemplateUri, ResourceUri, UriSegment};
 
 use super::authorization_decision::{self, Path};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VariableMode {
+    Scalar,
+    Tail,
+}
+
 pub(crate) struct AuthorizationTemplate<'a> {
     scheme: &'a str,
     authority: &'a str,
@@ -129,72 +135,108 @@ impl<'a> AuthorizationTemplate<'a> {
         )
     }
 
-    /// The description-pair profile accepts one or more whole scalar path
-    /// variables, without a reserved tail or an optional query expansion.
-    pub(crate) fn plain_scalar_variables<'t>(
+    /// The description-pair profile uses the native parser's whole path
+    /// variables, including a terminal reserved tail. Queries cannot participate.
+    pub(crate) fn pair_variables<'t>(
         &self,
         template: &'t ResourceTemplateUri,
-    ) -> Option<BTreeSet<&'t str>> {
-        if !self.query.is_empty() || self.path.iter().any(|part| matches!(part, Path::Tail)) {
+    ) -> Option<BTreeMap<&'t str, VariableMode>> {
+        if !self.query.is_empty() {
             return None;
         }
-        let variables: BTreeSet<_> = template.variables().collect();
-        (!variables.is_empty()
-            && variables.len()
-                == self
-                    .path
-                    .iter()
-                    .filter(|part| matches!(part, Path::Scalar))
-                    .count()
-            && variables.len() == template.variables().count())
-        .then_some(variables)
+        let mut names = template.variables();
+        let mut variables = BTreeMap::new();
+        for part in &self.path {
+            let mode = match part {
+                Path::Literal(_) => continue,
+                Path::Scalar => VariableMode::Scalar,
+                Path::Tail => VariableMode::Tail,
+            };
+            if variables.insert(names.next()?, mode).is_some() {
+                return None;
+            }
+        }
+        (!variables.is_empty() && names.next().is_none()).then_some(variables)
     }
 
-    /// Whether this plain scalar template can overlap another native path.
-    /// A terminal reserved tail can match its remaining segments, and a
-    /// template's optional query expansion also admits an address without one.
-    pub(crate) fn plain_scalar_overlaps(&self, other: &Self) -> bool {
+    /// Whether addresses in this pair's profile can overlap another native
+    /// template. Native authorization admits zero-length tails and optional
+    /// queries. A pair itself requires a nonempty reserved tail. This comparison
+    /// uses the same parsed fixed prefixes for scalar and tail routes.
+    pub(crate) fn pair_overlaps(&self, other: &Self) -> bool {
         if self.scheme != other.scheme
             || self.authority != other.authority
-            || (other.trailing_slash && !self.trailing_slash)
+            || other.trailing_slash && !self.trailing_slash
         {
             return false;
         }
-        let active = self.path.len()
-            + if self.trailing_slash && !other.trailing_slash {
-                1
-            } else {
-                0
-            };
-        let tail = matches!(other.path.last(), Some(Path::Tail));
-        if (tail && active < other.path.len() - 1) || (!tail && active != other.path.len()) {
+        let source_tail = matches!(self.path.last(), Some(Path::Tail));
+        let other_tail = matches!(other.path.last(), Some(Path::Tail));
+        let source_fixed = self.path.len() - usize::from(source_tail);
+        let other_fixed = other.path.len() - usize::from(other_tail);
+        let source_min =
+            self.path.len() + usize::from(self.trailing_slash && !other.trailing_slash);
+        // Non-tail paths have an exact length. Both tail paths have a suffix
+        // of unconstrained length after their fixed prefixes.
+        if (!source_tail && !other_tail && source_min != other_fixed)
+            || (!source_tail && other_tail && source_min < other_fixed)
+            || (source_tail && !other_tail && source_min > other_fixed)
+        {
             return false;
         }
-        self.path.iter().zip(&other.path).all(|(left, right)| {
-            !matches!((left, right), (Path::Literal(left), Path::Literal(right)) if left != right)
-        })
+        self.path[..source_fixed].iter().zip(&other.path[..other_fixed]).all(|(left,right)|!matches!((left,right),(Path::Literal(left),Path::Literal(right)) if left!=right))
     }
 
-    /// Capture decoded scalar values using the native matcher, then require
-    /// that Core's canonical expansion reconstructs the supplied URI exactly.
-    pub(crate) fn plain_scalar_values(
+    /// Capture the native path variables, preserving reserved-tail segment
+    /// boundaries. Require the Core expansion to reconstruct the original URI.
+    pub(crate) fn pair_values(
         &self,
         template: &ResourceTemplateUri,
         uri: &ResourceUri,
     ) -> Option<BTreeMap<String, String>> {
-        self.plain_scalar_variables(template)?;
+        self.pair_variables(template)?;
         let parts = uri.components().ok()?;
         if parts.has_query() || !self.matches(uri) {
             return None;
         }
+        let mut segments = parts.path_segments().collect::<Vec<_>>();
+        if self.trailing_slash {
+            segments.pop()?;
+        }
+        let mut segments = segments.into_iter();
         let mut variables = template.variables();
         let mut values = BTreeMap::new();
-        for (part, segment) in self.path.iter().zip(parts.path_segments()) {
-            if matches!(part, Path::Scalar) {
-                values.insert(variables.next()?.to_owned(), segment.into_owned());
+        for part in &self.path {
+            match part {
+                Path::Literal(_) => {
+                    segments.next()?;
+                }
+                Path::Scalar => {
+                    let segment = segments.next()?.into_owned();
+                    UriSegment::new(&segment).ok()?;
+                    values.insert(variables.next()?.to_owned(), segment);
+                }
+                Path::Tail => {
+                    let tail = segments
+                        .by_ref()
+                        .map(|segment| {
+                            let segment = segment.into_owned();
+                            if segment.contains(['/', '\\']) || UriSegment::new(&segment).is_err() {
+                                return None;
+                            }
+                            Some(segment)
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    values.insert(variables.next()?.to_owned(), tail.join("/"));
+                }
             }
         }
-        if variables.next().is_some() || template.expand_scalars(&values).ok().as_ref() != Some(uri)
+        if variables.next().is_some()
+            || segments.next().is_some()
+            || template.expand_scalars(&values).ok().as_ref() != Some(uri)
         {
             return None;
         }

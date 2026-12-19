@@ -1,9 +1,18 @@
+use super::LinkName;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use veoveo_types::ServerSlug;
 
 /// MCP result metadata the Hub attaches to what it federates: a [`HubMeta`].
 pub const HUB_META_KEY: &str = "ai.veoveo/hub";
+
+/// The Hub's selected runner on a forwarded tools/call request. The Hub
+/// replaces any caller value. This is routing context, not an access grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HubCallSelection {
+    pub link: LinkName,
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,

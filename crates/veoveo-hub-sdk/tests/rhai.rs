@@ -1,6 +1,11 @@
 //! The Rhai contract through ordinary hosted MCP discovery and typed routes.
 //! This fixture supplies synthetic binding metadata and validation results.
-use std::{num::NonZeroU32, sync::LazyLock};
+use sha2::{Digest as _, Sha384};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU32, NonZeroU64},
+    sync::LazyLock,
+};
 
 use rmcp::{
     ServerHandler,
@@ -18,15 +23,17 @@ use veoveo_hub_sdk::{
     },
     registration::{Access, PermissionDefinition},
     rhai::{
-        Diagnostic, DiagnosticPhase, EXTENSION_ID, Effect, EntryPoint, ModuleImports, RhaiContext,
-        RhaiConvention, RhaiToolLink, ScriptSource, ScriptValidation,
+        Callable, Diagnostic, DiagnosticStage, DynamicDispatch, EXTENSION_ID, Effect,
+        EntryDescription, EntryPoint, Function, ImportMode, Limits, ModuleLimits, ModulePin, Phase,
+        PhaseDescription, Profile, REVISION, RhaiContext, RhaiToolLink, ScriptModule, ScriptSource,
+        ScriptValidation, rhai_context, script_validation,
     },
     server_contract::{McpServerContract, McpServerSetup},
     tool_resource_links::TOOL_RESOURCE_LINKS_META,
 };
 use veoveo_types::{
     PermissionName, ResourceProfile, ResourceProfileSpec, ResourceRouteError, ResourceScheme,
-    ServerSlug,
+    ServerSlug, Sha384Digest,
 };
 
 const CONTEXT: &str = "editor://rhai/edit";
@@ -77,20 +84,16 @@ struct Edit {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(transparent)]
 #[veoveo_hub_sdk::tool(provider = Editor, output = ScriptValidation, name = "validate")]
-struct Validate {
-    script: String,
-}
+struct Validate(ScriptSource);
 
 // An unregistered request type can name a registered route. It must not be
 // accepted as the proof of that route's contract.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(transparent)]
 #[veoveo_hub_sdk::tool(provider = Editor, output = ScriptValidation, name = "validate")]
-struct OtherValidate {
-    script: String,
-}
+struct OtherValidate(ScriptSource);
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -123,55 +126,77 @@ struct ReadContext;
     content = RhaiContext, address = ContextAddress::Context)]
 struct OtherReadContext;
 
+fn nz(value: u32) -> NonZeroU32 {
+    NonZeroU32::new(value).unwrap()
+}
+
 fn context() -> RhaiContext {
-    RhaiContext {
-        convention: RhaiConvention::Rhai,
-        context: "editor.edit".to_owned(),
-        entry_points: vec![
-            EntryPoint {
-                name: "main".to_owned(),
-                parameters: vec![],
-                result: "Dynamic".to_owned(),
-                optional: false,
+    let entries = vec![
+        EntryPoint::Function {
+            function: Function::new("main", 0),
+            optional: false,
+        },
+        EntryPoint::Function {
+            function: Function::new("hook", 1),
+            optional: true,
+        },
+    ];
+    let profile = Profile {
+        name: "editor.edit".to_owned(),
+        imports: ImportMode::Disabled,
+        phases: BTreeMap::from([(
+            "edit".to_owned(),
+            Phase {
+                limits: Limits {
+                    source_bytes: nz(1024),
+                    operations: NonZeroU64::new(1000).unwrap(),
+                    call_levels: nz(32),
+                    expression_depth: nz(32),
+                    function_expression_depth: nz(16),
+                    array_items: nz(64),
+                    map_entries: nz(32),
+                    string_bytes: nz(1024),
+                    variables: nz(32),
+                    functions: nz(32),
+                    ast_nodes: nz(1024),
+                },
+                dispatch: DynamicDispatch::Static,
+                strict_map_properties: true,
+                entries: entries.clone(),
             },
-            EntryPoint {
-                name: "hook".to_owned(),
-                parameters: vec![],
-                result: "()".to_owned(),
-                optional: true,
-            },
-        ],
-        module_imports: ModuleImports::Disabled,
-        max_source_bytes: NonZeroU32::new(1024).unwrap(),
+        )]),
+        mutually_exclusive: vec![],
         effects: vec![Effect {
-            phase: "edit".to_owned(),
-            operation: "replace".to_owned(),
-            description: "Replace a fixture value".to_owned(),
+            callable: Callable::global("replace", 0),
+            phases: BTreeSet::from(["edit".to_owned()]),
         }],
-        bindings: json!({"functions": []}),
-    }
+    };
+    rhai_context(profile,None,BTreeMap::from([("edit".to_owned(),PhaseDescription{
+        entries:vec![EntryDescription::new(&entries[0],vec![],"Dynamic"),
+            EntryDescription::new(&entries[1],vec!["state".to_owned()],"()")],
+        bindings:json!({"functions":[{"name":"replace","numParams":0,"access":"public","signature":"replace()"}]}),
+    })])).unwrap()
 }
 
 fn valid() -> ScriptValidation {
-    ScriptValidation {
-        valid: true,
-        diagnostics: vec![],
-    }
+    script_validation(vec![]).unwrap()
 }
 
-fn validation(source: &str) -> ScriptValidation {
-    if source == "fixture" {
+fn validation(source: &ScriptSource) -> ScriptValidation {
+    if let Err(diagnostic) = source.check(&context()) {
+        return script_validation(vec![diagnostic]).unwrap();
+    }
+    if source.script == "fixture" {
         valid()
     } else {
-        ScriptValidation {
-            valid: false,
-            diagnostics: vec![Diagnostic {
-                phase: DiagnosticPhase::EntryPoint,
-                message: "fixture diagnostic".to_owned(),
-                line: Some(1),
-                column: Some(2),
-            }],
-        }
+        script_validation(vec![Diagnostic {
+            stage: DiagnosticStage::EntryPoint,
+            phase: Some("edit".to_owned()),
+            message: "fixture diagnostic".to_owned(),
+            line: Some(1),
+            column: Some(2),
+        }])
+        .unwrap()
     }
 }
 
@@ -200,7 +225,7 @@ where
         .tool::<Validate, _, _>(
             "Validate",
             policy(Permission::Validate),
-            |_, request, _| async move { Ok(validation(&request.script)) },
+            |_, request, _| async move { Ok(validation(&request.0)) },
         )
         .singleton(
             ReadContext,
@@ -406,7 +431,9 @@ fn shared_wire_schemas_require_optional_and_closed_source() {
     assert!(validator.is_valid(&document));
     for wrong_value in [None, Some(json!("true")), Some(json!(null))] {
         let mut malformed = document.clone();
-        let entry = malformed["entryPoints"][0].as_object_mut().unwrap();
+        let entry = malformed["profile"]["phases"]["edit"]["entries"][0]
+            .as_object_mut()
+            .unwrap();
         match wrong_value {
             Some(value) => {
                 entry.insert("optional".to_owned(), value);
@@ -419,28 +446,174 @@ fn shared_wire_schemas_require_optional_and_closed_source() {
         assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
     }
     let mut unknown = document.clone();
-    unknown["entryPoints"][0]["unknownOptional"] = json!(true);
+    unknown["profile"]["phases"]["edit"]["entries"][0]["unknownOptional"] = json!(true);
     assert!(!validator.is_valid(&unknown));
     assert!(serde_json::from_value::<RhaiContext>(unknown).is_err());
     let mut wrong_convention = document.clone();
     wrong_convention["convention"] = json!("org.example/rhai");
     assert!(!validator.is_valid(&wrong_convention));
     assert!(serde_json::from_value::<RhaiContext>(wrong_convention).is_err());
-    let mut wrong_resolver = document;
-    wrong_resolver["moduleImports"] = json!("anything");
+    let mut wrong_resolver = document.clone();
+    wrong_resolver["profile"]["imports"] = json!("anything");
     assert!(!validator.is_valid(&wrong_resolver));
     assert!(serde_json::from_value::<RhaiContext>(wrong_resolver).is_err());
+    assert_eq!(document["revision"], REVISION);
+    for revision in [None, Some(json!(2)), Some(json!("1")), Some(json!(null))] {
+        let mut malformed = document.clone();
+        match revision {
+            None => {
+                malformed.as_object_mut().unwrap().remove("revision");
+            }
+            Some(value) => malformed["revision"] = value,
+        }
+        assert!(!validator.is_valid(&malformed));
+        assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    }
     let source = serde_json::to_value(schemars::schema_for!(ScriptSource)).unwrap();
     let validator = jsonschema::validator_for(&source).unwrap();
     assert!(validator.is_valid(&json!({"script": ""})));
+    assert!(validator.is_valid(&json!({"script": "", "modules":[]})));
     for invalid in [
         json!({}),
         json!({"script":true}),
         json!({"script":"a","extra":false}),
+        json!({"script":"a","modules":[{"source":"a"}]}),
     ] {
         assert!(!validator.is_valid(&invalid));
         assert!(serde_json::from_value::<ScriptSource>(invalid).is_err());
     }
+}
+
+#[test]
+fn checked_context_rejects_inconsistent_phase_entry_and_binding_data() {
+    let document = json!(context());
+    let mut malformed = document.clone();
+    malformed["phases"]["edit"]["entries"][1]["parameters"] = json!([]);
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["phases"] = json!({});
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["phases"]["edit"]["bindings"] = json!({});
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["phases"]["edit"]["bindings"]["functions"][0]["numParams"] = json!(1);
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["profile"]["imports"] = json!("pinned");
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["moduleLimits"] = json!({"count":2,"bytes":64,"depth":2});
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["phases"]["edit"]["entries"][0] = document["phases"]["edit"]["entries"][1].clone();
+    assert!(serde_json::from_value::<RhaiContext>(malformed).is_err());
+}
+
+fn module(path: &str, identity: &str, source: &str) -> ScriptModule {
+    ScriptModule {
+        pin: ModulePin {
+            import_path: path.to_owned(),
+            identity: identity.to_owned(),
+            revision: "revision-1".to_owned(),
+            digest: Sha384Digest::from_bytes(Sha384::digest(source.as_bytes()).into()),
+        },
+        source: source.to_owned(),
+    }
+}
+
+#[test]
+fn script_preflight_validates_supplied_module_pins_and_source_bounds() {
+    let mut document = context().into_inner();
+    document.profile.imports = ImportMode::Pinned;
+    document.module_limits = Some(ModuleLimits {
+        count: nz(2),
+        bytes: nz(64),
+        depth: nz(2),
+    });
+    let pinned = RhaiContext::new(document).unwrap();
+    let mut source = ScriptSource::new("fixture");
+    source
+        .modules
+        .push(module("math", "fixture://math", "fn add(a,b){a+b}"));
+    assert!(source.check(&pinned).is_ok());
+    assert_eq!(
+        source.check(&context()).unwrap_err().stage,
+        DiagnosticStage::Import
+    );
+    let mut duplicate = source.clone();
+    duplicate.modules.push(source.modules[0].clone());
+    assert!(duplicate.check(&pinned).is_err());
+    let mut duplicate = source.clone();
+    duplicate
+        .modules
+        .push(module("other", "fixture://math", "x"));
+    assert!(duplicate.check(&pinned).is_err());
+    let mut changed = source.clone();
+    changed.modules[0].source.push('x');
+    assert!(changed.check(&pinned).is_err());
+    let mut too_many = source.clone();
+    too_many.modules.extend([
+        module("b", "fixture://b", "1"),
+        module("c", "fixture://c", "2"),
+    ]);
+    assert!(too_many.check(&pinned).is_err());
+    source
+        .modules
+        .push(module("b", "fixture://b", &"x".repeat(64)));
+    assert!(source.check(&pinned).is_err());
+    assert_eq!(
+        ScriptSource::new("x".repeat(1025))
+            .check(&pinned)
+            .unwrap_err()
+            .stage,
+        DiagnosticStage::Compile
+    );
+}
+
+#[test]
+fn validation_requires_coherent_typed_diagnostics() {
+    let outcome = validation(&ScriptSource::new("bad"));
+    let document = json!(outcome);
+    let schema = serde_json::to_value(schemars::schema_for!(ScriptValidation)).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&document));
+    assert_eq!(document["diagnostics"][0]["stage"], "entry_point");
+    assert_eq!(document["diagnostics"][0]["phase"], "edit");
+    let mut malformed = document.clone();
+    malformed["valid"] = json!(true);
+    assert!(serde_json::from_value::<ScriptValidation>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["diagnostics"][0]["stage"] = json!("unknown");
+    assert!(!validator.is_valid(&malformed));
+    assert!(serde_json::from_value::<ScriptValidation>(malformed).is_err());
+    let mut malformed = document.clone();
+    malformed["diagnostics"][0]["line"] = json!(null);
+    assert!(serde_json::from_value::<ScriptValidation>(malformed).is_err());
+    let mut malformed = document;
+    malformed["diagnostics"][0]["extra"] = json!(true);
+    assert!(!validator.is_valid(&malformed));
+    assert!(serde_json::from_value::<ScriptValidation>(malformed).is_err());
+}
+
+#[tokio::test]
+async fn validator_reports_disallowed_modules_without_executing_source() {
+    let hub = hub().granting([
+        grant(Permission::Run),
+        grant(Permission::Read),
+        grant(Permission::Validate),
+    ]);
+    let mut source = ScriptSource::new("fixture");
+    source
+        .modules
+        .push(module("math", "fixture://math", "fn add(a,b){a+b}"));
+    let response = hub
+        .rpc("tools/call", json!({"name":"validate","arguments":source}))
+        .await;
+    let validation: ScriptValidation =
+        serde_json::from_value(response["result"]["structuredContent"].clone()).unwrap();
+    assert!(!validation.valid);
+    assert_eq!(validation.diagnostics[0].stage, DiagnosticStage::Import);
 }
 
 #[test]
@@ -482,7 +655,7 @@ fn a_different_validator_contract_with_the_same_name_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "the Rhai validator requires one script string argument")]
+#[should_panic(expected = "the Rhai validator requires the shared ScriptSource schema")]
 fn an_incompatible_validator_input_schema_is_refused() {
     let _ = routes::<linked::Domain>()
         .tool::<BadValidate, _, _>(

@@ -78,9 +78,9 @@ pub async fn ontology(
         .expect("description JSON");
     let description: OntologyDescription =
         serde_json::from_value(value).expect("description has the shared JSON-LD shape");
-    description
-        .check_subject(record_uri)
-        .expect("description names its record");
+    marker
+        .check_description(&description, record_uri)
+        .expect("description names its record and agrees with any declared shape");
     description
 }
 

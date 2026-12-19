@@ -1123,10 +1123,10 @@ independent. A file's digest identifies the bytes without granting access.
 
 The `ai.veoveo/ontology` MCP extension lets a client find the meaning of a
 record and the operations that resolve, compute and check a defined measure.
-Both roles are independent of knowledge search and of each other. The SDK
+The roles are independent of knowledge search and of each other. The SDK
 derives the extension settings in `server/discover` from typed registrations.
-At revision 1, `roles` lists `description` for a description pair and `metric`
-for a metric tool, once each. A server with neither omits the extension.
+At revision 1, `roles` lists the supported `description`, `metric`, `concept`,
+`relationships` and `actions` roles once each. A server with none omits the extension.
 For example a server with both advertises
 `{"revision":1,"roles":["description","metric"]}`. Clients check the
 revision and required role before using the associated metadata. Unknown,
@@ -1137,14 +1137,50 @@ duplicate or empty roles cannot authorize an interpretation.
 Register the ordinary template first. The typed `ontology` registration adds
 a distinct description template in the same provider and scheme with the
 same read policy and a no-store response. Both use the same nonempty set of
-unique, simple path variables with identity bindings. Setup rejects a missing
+unique whole path variables with identity bindings. Each corresponding
+variable has the same mode, either scalar or one terminal reserved tail.
+A reserved tail captures one or more decoded path segments. Reject empty,
+dot and encoded separator segments in the tail. Both expansions must
+round-trip the same bound values canonically without a query or fragment.
+Setup rejects a missing
 or mismatched source type, duplicate pairing, ambiguous or unbound variables,
-or an incompatible route. The ordinary template keeps its native content,
+or an incompatible route. Neither template can overlap another native
+route in its admitted address family. This includes two reserved tails.
+The ordinary template keeps its native content,
 including any independent knowledge marker. Its additional
 `_meta["ai.veoveo/ontology"]` carries `revision` 1, `descriptionTemplate` and
 `bindings`, an object mapping each description variable to the corresponding
 record variable. Consumers check the revision, pair and bindings, expand the
 advertised template with the record's values and call `resources/read`.
+
+Where every record described by a pair has a known class, the owner can
+register a `shape` on that same marker. Use a small, typed
+[SHACL Core](https://www.w3.org/TR/shacl/) node shape, expressed as one
+JSON-LD object with expanded keys. A person can learn what a kind of
+record means before choosing an individual record. The declaration is
+public to anyone permitted to discover that pair. Include vocabulary
+terms only. Never infer a shape by sampling a person's records.
+
+- The node has `@type` containing only `sh:NodeShape` and one
+  `sh:targetClass` reference to the record's primary class.
+- Each optional `sh:property` has one `sh:path` and one `sh:class` for
+  the related node. The path is a predicate IRI reference or a blank
+  node containing one [sh:inversePath](https://www.w3.org/TR/shacl/#property-path-inverse)
+  predicate reference. References have only `@id`. Types and property
+  values use arrays. Expand `sh:` to `http://www.w3.org/ns/shacl#`.
+- Allow at most 16 distinct directed paths and 8 KiB for the complete
+  shape in compact JSON. Reject unknown keywords, extra fields,
+  unsupported paths, repeated directed paths and invalid vocabulary IRIs.
+  Check the same rules at registration and when decoding a marker.
+
+The typed registration checks every description against its declaration.
+Require the subject's explicit types to include the target class. Every
+present neighbor on a declared path must explicitly include the declared
+class. Keep the graph open to additional predicates. A path makes no
+assertion that a particular edge exists, is readable, or has a minimum
+count. Absent paths are valid. Share the owner's class and predicate
+constants between the registration, record projection and search. An
+owner without a uniform profile can register a pair without a shape.
 
 The description template and its single text response have media type
 `application/ld+json`. The read result carries
@@ -1196,6 +1232,80 @@ trusted consumer reopens the definition and the evidence independently.
 A marker alone cannot attest a result or select executable code. An ordinary
 MCP client can still call a permitted native tool without using this role.
 
+### Concept resolution and relationship traversal
+
+A provider may expose a `concept` role through a domain listing and a
+concept resolver. Register both as distinct synchronous read tools. The
+resolver carries a revisioned `ai.veoveo/ontology` marker naming the
+`domainTool`. Both must be available to the caller. Project the name to
+the same selected provider and runner as the resolver. A domain identifies
+its owner and scope. Resolving a concept identifies the definition's
+revision, native resource and vocabulary terms. Distinguish an exact match
+from a choice of several meanings, including two scopes with the same label.
+An exact revision request never resolves to a later version.
+The domain listing accepts a bounded page request and returns domain and
+scope IRIs, a label and the owner's native URI. The resolver selects by
+term IRI or exact label and may narrow to a domain, scope and native revision
+identifier. Its result is missing, exact or ambiguous with distinct choices.
+Each concept has the domain, scope, term, label, native definition URI,
+exact revision and declared vocabulary types. The SDK checks the selector
+and every choice against the request. The owner establishes current access
+and the completeness of an exact result. Both domain and relationship readers use the existing `CollectionTool`,
+`List<T>` selection and Core `Page` with a caller-bound `Pager`. Their input
+has `filters`, `limit` and optional `cursor`, and their output has `items`,
+`limit` and `nextCursor`. Relationship filters contain `subject`,
+`direction` and optional `predicate`.
+
+The `relationships` role marks a synchronous read tool. Given a native
+subject, direction, optional predicate and bounded page request, it returns
+directed statements with typed participants and citations. Keep each
+statement's subject and object in their actual order, even when asking for
+incoming edges. The resource owner filters before paging and repeats access
+checks on every page. Bind cursors to the current caller, scope, selection
+and query. Emit no estimate of invisible records. A collection that fits
+in the ordinary JSON-LD description does not require a traversal tool.
+
+### Native actions
+
+The `actions` role marks a synchronous reader of eligible operations. A
+provider binds each action to a registered native tool in the same server.
+The reader takes the current resource identity and, where applicable,
+its exact revision or history point. Each permitted choice identifies a
+vocabulary term, its target tool and the selected subject. A suggested
+argument is an input for review. Neither the reader nor a contract browser
+invokes the target. Discovery admits a binding only while the caller can
+discover the target. A Hub projects each admitted target name through the
+selected provider and drops any choice it cannot verify. The action owner
+rechecks current access, eligibility and input constraints on invocation.
+No signed access URL, credential or implied grant travels in a choice.
+Optional argument bindings map an existing, explicitly named target input
+field to the selected subject URI, revision or history point. All values
+come from the checked action selection. Bindings describe exact scalar
+pass-through only. Omit a binding when the native input has a different
+representation. Setup checks field names and compatible input schemas,
+and the SDK verifies the action reader's emitted choices against the
+registered binding and current tool policy. The reader advertises only
+currently discoverable target names and returns no arbitrary arguments.
+
+For linked tools the Hub removes supplied `ai.veoveo/hub` request metadata
+and inserts its own selected link in the typed `HubCallSelection`. On a
+relationship or action reader the SDK checks that the subject is a native
+resource of the provider. It removes exactly the selected link prefix
+and passes the ordinary local URI to the native handler. The selected
+link must agree with the presence of the verified identity's linked
+repository grant. An absent link means the direct provider URI is used.
+The marker carries no grant. The
+handler repeats row and source access checks, and includes the selected
+runner in its continuation scope where applicable.
+
+Validated SDK knowledge hits carry a result-level `ai.veoveo/knowledge`
+marker with revision 1 and layout `hits`. Domain, concept, relationship
+and action results carry `ai.veoveo/ontology` with revision 1 and their
+layout. These exact layouts let the Hub project only typed native record
+and tool references in structured content and its mirrored text. The Hub
+preserves vocabulary IRIs and foreign providers' native URIs. Arbitrary
+unmarked tool results retain their ordinary behavior.
+
 ## Rhai
 
 The `ai.veoveo/rhai` MCP extension describes the embedded scripting capability
@@ -1203,17 +1313,33 @@ of a tool. The SDK defines the wire types and registration. The provider owns
 its actual engine, types, functions, phases, effects, limits and admission.
 Validation compiles and checks entry points without executing effects.
 
-- **Context.** A fixed JSON resource uses `RhaiContext`. It names the convention,
-  host context, entry points, module import policy, source byte limit, phase
-  effects and the engine's generated binding metadata. Every entry point names
-  its parameters and result and includes a required `optional` boolean. The
-  module import policy is `disabled`. Further import policies require a
-  defined contract and implementation. The host supplies these descriptions.
-- **Validation.** A synchronous validator tool takes a JSON object with one
-  required string member `script` and returns
-  `ScriptValidation` with `valid` and typed diagnostics. A diagnostic names its
-  compile or entry-point phase, message and optional line and column. A valid
-  script still needs the native host's execution admission.
+- **Context.** A fixed JSON resource uses `RhaiContext`. The convention
+  is `ai.veoveo/rhai` and its first typed host profile has `revision` 1.
+  Refuse an unsupported revision before interpreting the profile. This
+  identifies the wire contract independently of the interpreter's version
+  and the revisions of individual scripts or modules. Its `profile` is
+  the [typed profile](https://github.com/VeoveoAI/veoveo-core/blob/main/platform/rhai/DESIGN.md#profiles)
+  used to configure the engine. It names the host, import policy, phases,
+  limits, entry points, callable effects and exclusive alternatives. Keep
+  one source for these values. A script body and a function are different
+  entry points. Attach parameter and result descriptions to the actual
+  phase and entry, and describe any native effects of a returned value.
+  Give the generated binding metadata for each phase. Reject inconsistent
+  phase, entry and binding declarations, including an arity mismatch.
+- **Imports.** An import policy of `disabled` forbids modules. A host
+  supporting `pinned` imports reports the closure's `moduleLimits` and
+  resolves explicit module names to immutable identities, revisions and
+  content digests. Use the runtime's pin and limit types in both places.
+- **Validation.** A synchronous validator takes `ScriptSource`, a closed
+  object containing a required string `script` and optionally `modules`,
+  each containing a pin and source text. It checks the supplied closure
+  without fetching or initializing modules, running a script or applying
+  effects. Reject unexpected modules, missing imports, cycles, inconsistent
+  pins, unknown calls and effects outside their permitted phases. Return
+  `ScriptValidation` with `valid` and typed diagnostics. A diagnostic names
+  the stage, host phase when known, message and optional line and column.
+  A valid script still needs the native host's execution admission and
+  current authorization for all sources.
 - **Registration.** After registering the typed script tool, a fixed resource
   of content `RhaiContext` and the validator tool of output `ScriptValidation`,
   use `RoutesBuilder::rhai::<Script, _, Validator>(ReadContext)`. All three
@@ -1264,18 +1390,32 @@ one's search themselves.
   - Input, `KnowledgeQuery`: `parts`, 1 to 16 ordered `ContentPart`s, each `text` with its
     text or `image`, `audio` or `video` with a `SignedMedia`: `url`, optional `headers`,
     `mediaType` and `size` in bytes; optional `collections`, at most 16 and each once,
-    each a marked collection of this server; optional `limit`, 1 to 20, default 10. A media part carries its
+    each a marked collection of this server. Optional `types` lists up to
+    16 different vocabulary IRIs using the ontology contract's canonical
+    spelling. Omitted or empty means all types. A nonempty selection
+    requires at least one exact declared type in common. The record type
+    declaration uses the same bounded unique list on the hit. Collection and
+    type restrictions both apply before ranking. No inference from a
+    file suffix, textual label or unverified user tag is performed.
+    Optional `limit` is 1 to 20, default 10. A media part carries its
     `SignedMedia` members beside its `type`, and its media type is of its type: an image
     `image/*`, a video `video/*`, and audio `audio/*` or a video's soundtrack, `video/*`.
     The URL is an absolute `https` or `http` URL of at most 8,192 bytes, at most 32
-    headers bind it, and the size is 1 byte to 5 TiB. An empty `collections` names none.
+    headers bind it, and the size is 1 byte to 5 TiB.
   - Output, `KnowledgeResults`: `hits` in rank order, each `KnowledgeHit` with `uri`,
-    `collection`, `title`, a `snippet` of at most 320 characters and, when the record
+    `collection`, `types`, `title`, a `snippet` of at most 320 characters and, when the record
     keeps one, `modifiedAt`; the result content holds one `resource_link` per hit. A
     caller reads a hit through its server for the record itself.
   - The searcher chooses the modality, never the server: every collection lives in one
     multimodal embedding space, so a server answers a query in any modality and declares
     none.
+  - `types` on a hit are the owner's authorized record types. A provider
+    with no type information returns an empty list. Where the same record has
+    a semantic description, share the type declarations. Check the caller's
+    selection against each returned hit. A PostgreSQL collection with uniform
+    types declares them once. It skips an inapplicable source before embedding
+    or ranking and checks the loaded hits against that declaration. A mixed
+    collection must filter at its source before applying a result limit.
   - A signed URL is a credential for its few minutes of life: the SDK never echoes it in
     a result, an error, a log or `Debug` output.
 - **Wiring.** A Rust server implements `KnowledgeSearch`, whose one method,
@@ -1374,6 +1514,36 @@ one's search themselves.
 - **Types.** The query, hit, part, marker and `Embeddings` types are in the `contract`
   feature, with schemas generated by Schemars; `Embedder` is in `client`, beside
   `HubClient`; `KnowledgeSearch`, the checks and `PgKnowledge` are in `server`.
+
+### Search over an authorized snapshot
+
+Some owners already have a complete, bounded listing in memory. Let
+them rank that listing with the same `KnowledgeQuery`, hit checks,
+`Embedder` and reciprocal rank fusion as the PostgreSQL source. The owner
+supplies the current reader's candidate hits and plain document text.
+It rechecks the selection and source revision before delivery. A caller's
+listing cannot be reconstructed from cached vectors.
+
+Apply the collection and type selection before embedding or scoring.
+With no eligible candidates return an empty result without calling the
+embedder. Embed the query once. Supply eligible text to the same caller's
+document embedder in bounded batches. Compare only vectors from the same
+checkpoint and dimension. Deterministically combine text matches with
+cosine ranking, break ties by resource identity and apply the result limit
+last. Reject duplicate records, mismatched counts, incompatible vectors or
+an oversized listing. The bounded snapshot helper admits at most 512
+records, 64 KiB per document and 4 MiB of document text in total. It
+compares at most 16,384 dimensions per vector and embeds document text
+in batches of at most eight items and 64 KiB of combined text. Blank or
+invalid plain documents fail before embedding. Text ranking counts distinct matching case-folded
+words. The helper retains no vectors or documents between calls. Never present an arbitrary prefix as a complete
+search. Owners with large persistent collections use an indexed source.
+
+Keep any reuse of document vectors bounded, local to the owner and tied
+to the model, current authority and digest of the exact selected input.
+Never retain query content, transfer credentials, raw documents or hits
+for this purpose. Only an explicit search may cause an embedding call.
+Ordinary catalog discovery, descriptions and record reads do no indexing.
 
 ## Crate Documents
 

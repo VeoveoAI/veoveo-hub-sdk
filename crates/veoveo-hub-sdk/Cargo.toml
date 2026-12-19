@@ -76,6 +76,7 @@ veoveo-audit-contract.workspace = true
 veoveo-jose = { workspace = true, optional = true }
 veoveo-oauth = { workspace = true, optional = true }
 veoveo-types.workspace = true
+veoveo-rhai.workspace = true
 veoveo-skills.workspace = true
 veoveo-usage-contract.workspace = true
 base64.workspace = true

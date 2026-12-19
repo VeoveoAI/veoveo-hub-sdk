@@ -25,6 +25,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use std::{
     any::TypeId,
     collections::{BTreeMap, BTreeSet},
@@ -36,6 +37,63 @@ use std::{
 use veoveo_types::{
     Collection, Page, PermissionName, ResourceAddress, ResourceTemplateUri, ResourceTypeName,
 };
+
+mod ontology;
+
+// Remove descriptive annotations only at schema nodes, never a property or
+// definition whose actual name is `title` or `description`.
+fn structural(mut value: Value) -> Value {
+    fn visit(value: &mut Value) {
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        object.remove("title");
+        object.remove("description");
+        for key in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            if let Some(values) = object.get_mut(key).and_then(Value::as_object_mut) {
+                for value in values.values_mut() {
+                    visit(value);
+                }
+            }
+        }
+        for key in [
+            "items",
+            "additionalProperties",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+            "propertyNames",
+        ] {
+            if let Some(value) = object.get_mut(key) {
+                visit(value);
+            }
+        }
+        for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            if let Some(values) = object.get_mut(key).and_then(Value::as_array_mut) {
+                for value in values {
+                    visit(value);
+                }
+            }
+        }
+    }
+    visit(&mut value);
+    value
+}
+fn input_matches<R: JsonSchema + 'static>(route: &Tool) -> bool {
+    let mut expected = (*rmcp::handler::server::tool::schema_for_type::<R>()).clone();
+    crate::hosting::publish_input_schema(&mut expected);
+    structural(Value::Object((*route.input_schema).clone())) == structural(Value::Object(expected))
+}
+
+use ontology::Binding as OntologyBinding;
 
 type Pending<T> = Pin<Box<dyn Future<Output = Result<T, ErrorData>> + Send>>;
 type ToolHandler<D> = Arc<
@@ -322,29 +380,6 @@ struct ResourceMetaLink {
     validation_tool: Option<crate::hub::HubToolName>,
 }
 
-fn rhai_validation_schema(schema: &serde_json::Map<String, serde_json::Value>) -> bool {
-    fn without_annotations(
-        mut schema: serde_json::Map<String, serde_json::Value>,
-    ) -> serde_json::Map<String, serde_json::Value> {
-        schema.remove("title");
-        schema.remove("description");
-        if let Some(script) = schema
-            .get_mut("properties")
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|properties| properties.get_mut("script"))
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            script.remove("title");
-            script.remove("description");
-        }
-        schema
-    }
-    let mut expected =
-        (*rmcp::handler::server::tool::schema_for_type::<crate::rhai::ScriptSource>()).clone();
-    super::publish_input_schema(&mut expected);
-    without_annotations(schema.clone()) == without_annotations(expected)
-}
-
 struct ToolRoute<D> {
     descriptor: Tool,
     policy: RoutePolicy,
@@ -352,7 +387,7 @@ struct ToolRoute<D> {
     task: bool,
     request_type: Option<TypeId>,
     resource_meta: BTreeMap<String, ResourceMetaLink>,
-    metric: Option<crate::ontology::OntologyMetricLink>,
+    ontology: Option<OntologyBinding>,
 }
 struct PromptRoute<D> {
     descriptor: Prompt,
@@ -436,14 +471,17 @@ impl<D: DomainServer> Routes<D> {
         }) {
             roles.push(OntologyRole::Description);
         }
-        if self
+        for role in self
             .inner
             .tools
             .values()
-            .any(|route| route.metric.is_some())
+            .filter_map(|route| route.ontology.as_ref().and_then(OntologyBinding::role))
         {
-            roles.push(OntologyRole::Metric);
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
         }
+        roles.sort();
         (!roles.is_empty()).then(|| OntologyCapability::new(roles).expect("derived ontology roles"))
     }
     /// The templates the routes mark as knowledge collections.
@@ -619,6 +657,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
         );
         let _ = self.permission_declarations();
         self.link_app_tools();
+        self.check_ontology_actions();
         if let Some(surfaces) = self.surfaces() {
             let slug = crate::server_contract::provider_slug::<D::Contract>();
             if let Err(error) = surfaces.check(&slug, self.app_origin.is_some()) {
@@ -723,10 +762,15 @@ impl<D: DomainServer> RoutesBuilder<D> {
         self.resources.push(route);
     }
 
-    fn ontology_overlap(description: &ResourceRoute<D>, other: &ResourceRoute<D>) -> bool {
+    fn ontology_overlap(paired: &ResourceRoute<D>, other: &ResourceRoute<D>) -> bool {
         use crate::registration::authorization_template::AuthorizationTemplate;
-        let Some(template) = description.template.as_ref().filter(|template| {
+        let Some(template) = paired.template.as_ref().filter(|template| {
             template.descriptor().mime_type.as_deref() == Some(crate::ontology::MIME_TYPE)
+                || template
+                    .descriptor()
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.0.contains_key(crate::ontology::EXTENSION_ID))
         }) else {
             return false;
         };
@@ -734,7 +778,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             AuthorizationTemplate::parse(template.template()).expect("typed description template");
         other.fixed.as_ref().is_some_and(|resource| {
             parsed
-                .plain_scalar_values(template.template(), resource.address())
+                .pair_values(template.template(), resource.address())
                 .is_some()
         }) || other.template.as_ref().is_some_and(|other| {
             crate::ontology::templates_overlap(template.template(), other.template())
@@ -968,8 +1012,8 @@ impl<D: DomainServer> RoutesBuilder<D> {
             "the Rhai validator must be a synchronous read tool"
         );
         assert!(
-            rhai_validation_schema(&validator.descriptor.input_schema),
-            "the Rhai validator requires one script string argument"
+            input_matches::<crate::rhai::ScriptSource>(&validator.descriptor),
+            "the Rhai validator requires the shared ScriptSource schema"
         );
         let validation_tool =
             crate::hub::HubToolName::parse(V::TOOL).expect("valid Rhai validator tool name");
@@ -1038,8 +1082,11 @@ impl<D: DomainServer> RoutesBuilder<D> {
         }
         let route = self.tools.get_mut(C::TOOL).expect("registered computation");
         assert!(
-            route.metric.replace(marker).is_none(),
-            "a computation has one metric binding"
+            route
+                .ontology
+                .replace(OntologyBinding::Metric(marker))
+                .is_none(),
+            "a computation has one ontology binding"
         );
         self
     }
@@ -1305,7 +1352,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             let access = access.clone();
             Box::pin(async move {
                 access.check(&context)?;
-                let request = match serde_json::from_value(serde_json::Value::Object(
+                let request = match serde_json::from_value(Value::Object(
                     request.arguments.unwrap_or_default(),
                 )) {
                     Ok(request) => request,
@@ -1335,7 +1382,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         task,
                         request_type: Some(TypeId::of::<R>()),
                         resource_meta: BTreeMap::new(),
-                        metric: None,
+                        ontology: None,
                     }
                 )
                 .is_none(),
@@ -1373,10 +1420,11 @@ impl<D: DomainServer> RoutesBuilder<D> {
             let access = access.clone();
             Box::pin(async move {
                 access.check(&context)?;
-                let request = serde_json::from_value(serde_json::Value::Object(
-                    request.arguments.unwrap_or_default(),
-                ))
-                .map_err(|_| ErrorData::invalid_params("invalid collection arguments", None))?;
+                let request =
+                    serde_json::from_value(Value::Object(request.arguments.unwrap_or_default()))
+                        .map_err(|_| {
+                            ErrorData::invalid_params("invalid collection arguments", None)
+                        })?;
                 let page = handler(domain, request, context).await?;
                 result(&page)
             })
@@ -1390,9 +1438,9 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         policy,
                         invoke,
                         task: false,
-                        request_type: None,
+                        request_type: Some(TypeId::of::<List<T>>()),
                         resource_meta: BTreeMap::new(),
-                        metric: None,
+                        ontology: None,
                     }
                 )
                 .is_none(),
@@ -1422,7 +1470,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                 access.check(&context)?;
                 let arguments = request.arguments.unwrap_or_default();
                 let query: KnowledgeQuery =
-                    serde_json::from_value(serde_json::Value::Object(arguments.clone())).map_err(
+                    serde_json::from_value(Value::Object(arguments.clone())).map_err(
                         // The decoder's message can quote an argument, such as a signed URL.
                         |_| {
                             ErrorData::invalid_params(
@@ -1446,7 +1494,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                         task: false,
                         request_type: None,
                         resource_meta: BTreeMap::new(),
-                        metric: None,
+                        ontology: None,
                     }
                 )
                 .is_none(),
@@ -1530,7 +1578,46 @@ impl<D: DomainServer> RoutesBuilder<D> {
     /// typed member template. The two routes use the same read policy and
     /// bind the same path variables. Only the ordinary template is marked.
     pub fn ontology<Record, Description, H, F>(
+        self,
+        builder: ResourceBuilder<Description, Ready<H>, Ready<RoutePolicy>, Ready<ReadCache>>,
+    ) -> Self
+    where
+        Record: TemplateRead<Provider = <D::Contract as McpServerContract>::Provider>,
+        Description: TemplateRead<
+                Provider = <D::Contract as McpServerContract>::Provider,
+                Content = crate::ontology::OntologyDescription,
+            > + Send,
+        H: Fn(D, Description, RequestContext<RoleServer>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<crate::ontology::OntologyDescription, ErrorData>>
+            + Send
+            + 'static,
+    {
+        self.ontology_pair::<Record, Description, H, F>(None, builder)
+    }
+
+    /// Add a description pair with an optional-edge SHACL node shape.
+    pub fn ontology_shaped<Record, Description, H, F>(
+        self,
+        shape: crate::ontology::OntologyShape,
+        builder: ResourceBuilder<Description, Ready<H>, Ready<RoutePolicy>, Ready<ReadCache>>,
+    ) -> Self
+    where
+        Record: TemplateRead<Provider = <D::Contract as McpServerContract>::Provider>,
+        Description: TemplateRead<
+                Provider = <D::Contract as McpServerContract>::Provider,
+                Content = crate::ontology::OntologyDescription,
+            > + Send,
+        H: Fn(D, Description, RequestContext<RoleServer>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<crate::ontology::OntologyDescription, ErrorData>>
+            + Send
+            + 'static,
+    {
+        self.ontology_pair::<Record, Description, H, F>(Some(shape), builder)
+    }
+
+    fn ontology_pair<Record, Description, H, F>(
         mut self,
+        shape: Option<crate::ontology::OntologyShape>,
         builder: ResourceBuilder<Description, Ready<H>, Ready<RoutePolicy>, Ready<ReadCache>>,
     ) -> Self
     where
@@ -1558,13 +1645,39 @@ impl<D: DomainServer> RoutesBuilder<D> {
         let source_uri = ResourceTemplateUri::new(Record::TEMPLATE).expect("typed record template");
         let description_uri =
             ResourceTemplateUri::new(Description::TEMPLATE).expect("typed description template");
-        let marker = OntologyMarker::new(&source_uri, description_uri.clone())
+        let mut marker = OntologyMarker::new(&source_uri, description_uri.clone())
             .expect("invalid ontology template pair");
+        marker.shape = shape;
+        marker
+            .validate(&source_uri)
+            .expect("invalid ontology template pair or shape");
         assert_eq!(
             source_uri.as_str().split_once("://").unwrap().0,
             D::Contract::scheme().as_str(),
             "ontology templates stay in their provider's scheme"
         );
+        let parsed =
+            crate::registration::authorization_template::AuthorizationTemplate::parse(&source_uri)
+                .expect("typed record template");
+        for existing in &self.resources {
+            if existing
+                .template
+                .as_ref()
+                .is_some_and(|template| template.template() == &source_uri)
+            {
+                continue;
+            }
+            assert!(
+                !existing.fixed.as_ref().is_some_and(|resource| parsed
+                    .pair_values(&source_uri, resource.address())
+                    .is_some())
+                    && !existing.template.as_ref().is_some_and(|template| {
+                        crate::ontology::templates_overlap(&source_uri, template.template())
+                            .expect("typed resource template")
+                    }),
+                "ontology record route overlaps another resource"
+            );
+        }
         let source = self
             .resources
             .iter_mut()
@@ -1635,7 +1748,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
                     }
                 }
                 let output = handler(domain, read, context).await?;
-                output.check_subject(&expected).map_err(|_| {
+                marker.check_description(&output, &expected).map_err(|_| {
                     ErrorData::internal_error(
                         "invalid ontology description returned by record owner",
                         None,
@@ -1843,24 +1956,10 @@ impl<D: DomainServer> RoutesBuilder<D> {
                             .expect("typed resource marker serializes"),
                     );
                 }
-                if let Some(marker) = &route.metric {
-                    let visible =
-                        [&marker.definition_tool, &marker.evidence_tool]
-                            .iter()
-                            .all(|name| {
-                                self.tools
-                                    .get(name.as_str())
-                                    .expect("registered metric tool")
-                                    .policy
-                                    .check(context)
-                                    .is_ok()
-                            });
-                    if visible {
-                        tool.meta.get_or_insert_with(MetaObject::new).insert(
-                            crate::ontology::EXTENSION_ID.to_owned(),
-                            serde_json::to_value(marker).expect("typed metric link serializes"),
-                        );
-                    }
+                if let Some(marker) = self.ontology_marker(route, context) {
+                    tool.meta
+                        .get_or_insert_with(MetaObject::new)
+                        .insert(crate::ontology::EXTENSION_ID.to_owned(), marker);
                 }
                 tool
             })
@@ -1874,20 +1973,33 @@ impl<D: DomainServer> RoutesBuilder<D> {
     pub(crate) async fn call(
         &self,
         domain: D,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let route = self
             .tools
             .get(request.name.as_ref())
             .ok_or_else(|| ErrorData::invalid_params("unknown typed tool", None))?;
-        if !self.starts_tasks {
-            return (route.invoke)(domain, request, context).await;
+        let selection = self.ontology_selection(route, &domain, &mut request, &mut context)?;
+        let read_context = selection.as_ref().map(|_| context.clone());
+        let answer = if self.starts_tasks {
+            // A slot for the Task a call may start, which its result then names.
+            let calls = crate::durable_tasks::CallTasks::default();
+            context.extensions.insert(calls.clone());
+            named((route.invoke)(domain, request, context).await, &calls)
+        } else {
+            (route.invoke)(domain, request, context).await
+        }?;
+        if let Some(selection) = selection {
+            self.ontology_answer(
+                route,
+                selection,
+                &read_context.expect("captured reader context"),
+                answer,
+            )
+        } else {
+            Ok(answer)
         }
-        // A slot for the Task the call may start, which its result then names.
-        let calls = crate::durable_tasks::CallTasks::default();
-        context.extensions.insert(calls.clone());
-        named((route.invoke)(domain, request, context).await, &calls)
     }
     pub(crate) async fn read(
         &self,

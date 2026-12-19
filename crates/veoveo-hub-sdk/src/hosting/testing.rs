@@ -174,6 +174,7 @@ pub struct TestHub {
     slug: crate::ServerSlug,
     mount: String,
     permissions: BTreeSet<PermissionName>,
+    repository: Option<crate::registration::RepositoryGrant>,
 }
 
 impl TestHub {
@@ -183,6 +184,7 @@ impl TestHub {
             mount: server.mount.prefix().to_owned(),
             router: server.router,
             permissions: BTreeSet::new(),
+            repository: None,
         }
     }
 
@@ -190,6 +192,12 @@ impl TestHub {
     /// would. Each must belong to the server's namespace.
     pub fn granting(mut self, permissions: impl IntoIterator<Item = PermissionName>) -> Self {
         self.permissions = permissions.into_iter().collect();
+        self
+    }
+
+    /// Issue the signed repository grant of a linked runner for this fixture.
+    pub fn linked_repository(mut self, repository: crate::registration::RepositoryGrant) -> Self {
+        self.repository = Some(repository);
         self
     }
 
@@ -203,21 +211,24 @@ impl TestHub {
     pub fn token_granting(&self, permissions: impl IntoIterator<Item = PermissionName>) -> String {
         HubInternalTokenIssuer::new(TokenIssuer::parse(TEST_ISSUER).unwrap(), signing_key())
             .unwrap()
-            .issue(ForwardedRequest {
-                deployment: deployment_id(),
-                profile: HubProfileId::parse("operations").unwrap(),
-                server: self.slug.clone(),
-                audience: ResourceIndicator::parse(TEST_RESOURCE).unwrap(),
-                client: OAuthClientId::parse(TEST_CLIENT).unwrap(),
-                actor: principal(),
-                authority: authority(),
-                permissions: permissions.into_iter().collect(),
-                request_context: None,
-                acting_server: None,
-                acting_task: None,
-                delegation_context: None,
-                expires_at: Utc::now() + TimeDelta::minutes(5),
-            })
+            .issue_with_repository(
+                ForwardedRequest {
+                    deployment: deployment_id(),
+                    profile: HubProfileId::parse("operations").unwrap(),
+                    server: self.slug.clone(),
+                    audience: ResourceIndicator::parse(TEST_RESOURCE).unwrap(),
+                    client: OAuthClientId::parse(TEST_CLIENT).unwrap(),
+                    actor: principal(),
+                    authority: authority(),
+                    permissions: permissions.into_iter().collect(),
+                    request_context: None,
+                    acting_server: None,
+                    acting_task: None,
+                    delegation_context: None,
+                    expires_at: Utc::now() + TimeDelta::minutes(5),
+                },
+                self.repository.clone(),
+            )
             .unwrap()
             .bearer_token
     }
@@ -281,11 +292,16 @@ impl TestHub {
         mut params: serde_json::Value,
         bearer: Option<&str>,
     ) -> Request<Body> {
-        params["_meta"] = serde_json::json!({
+        let lifecycle = serde_json::json!({
             "io.modelcontextprotocol/protocolVersion": TEST_PROTOCOL_VERSION,
             "io.modelcontextprotocol/clientInfo": {"name": "test-hub", "version": "1"},
             "io.modelcontextprotocol/clientCapabilities": {}
         });
+        if let Some(meta) = params["_meta"].as_object_mut() {
+            meta.extend(lifecycle.as_object().expect("lifecycle metadata").clone());
+        } else {
+            params["_meta"] = lifecycle;
+        }
         let mut request = self
             .request("/mcp")
             .method("POST")

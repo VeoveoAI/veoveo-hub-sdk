@@ -1,0 +1,14 @@
+{
+  "@type": ["http://www.w3.org/ns/shacl#NodeShape"],
+  "http://www.w3.org/ns/shacl#targetClass": [{"@id": "https://schema.org/CreativeWork"}],
+  "http://www.w3.org/ns/shacl#property": [
+    {
+      "http://www.w3.org/ns/shacl#path": [{"@id": "http://www.w3.org/ns/prov#wasDerivedFrom"}],
+      "http://www.w3.org/ns/shacl#class": [{"@id": "https://schema.org/CreativeWork"}]
+    },
+    {
+      "http://www.w3.org/ns/shacl#path": [{"http://www.w3.org/ns/shacl#inversePath": [{"@id": "https://schema.org/hasPart"}]}],
+      "http://www.w3.org/ns/shacl#class": [{"@id": "https://schema.org/CreativeWork"}]
+    }
+  ]
+}

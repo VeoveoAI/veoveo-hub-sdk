@@ -16,9 +16,12 @@ use uuid::Uuid;
 use veoveo_task::{RecoveryClass, TaskFailure, TaskRuntime, TaskSnapshot, TaskTransition};
 use veoveo_types::{TaskId, TaskTypeName};
 
+#[cfg(test)]
+use super::ContentPart;
+use super::search::query_text;
 use super::{
-    ContentPart, ContentParts, Embedder, EmbeddingModel, EmbeddingPurpose, KnowledgeCaller,
-    KnowledgeCollection, KnowledgeHit, KnowledgeQuery, KnowledgeSearch, SearchContext, fuse,
+    ContentParts, Embedder, EmbeddingModel, EmbeddingPurpose, KnowledgeCaller, KnowledgeCollection,
+    KnowledgeHit, KnowledgeQuery, KnowledgeSearch, SearchContext, fuse,
 };
 use crate::{
     client::HubClient,
@@ -149,6 +152,11 @@ pub trait PgKnowledgeSource<D: DomainServer>: Send + Sync + 'static {
 
     /// The collection, which a template of the server marks.
     fn collection(&self) -> KnowledgeCollection;
+
+    /// Uniform, authoritative record types of this collection. Empty is unknown.
+    fn types(&self) -> super::KnowledgeTypes {
+        super::KnowledgeTypes::default()
+    }
 
     /// The collection's table, key column and read rule.
     fn table(&self) -> PgKnowledgeTable;
@@ -307,6 +315,7 @@ impl<D: DomainServer, E: Embedder> Clone for PgKnowledge<D, E> {
 
 struct Registered<D> {
     collection: KnowledgeCollection,
+    types: super::KnowledgeTypes,
     schema: PgIdentifier,
     table: PgKnowledgeTable,
     key_type: &'static str,
@@ -352,6 +361,7 @@ impl<D: DomainServer, E: Embedder + 'static> PgKnowledge<D, E> {
             version: version_statement(&schema, &table, key_type).into(),
             write: write_statement(&schema, &table, key_type).into(),
             collection,
+            types: source.types(),
             schema,
             table,
             key_type,
@@ -713,18 +723,6 @@ fn vector_text(vector: &[f32]) -> String {
     text
 }
 
-/// The text of a query: its text parts in order, joined by spaces, when it holds any.
-fn query_text(parts: &ContentParts) -> Option<String> {
-    let texts: Vec<&str> = parts
-        .iter()
-        .filter_map(|part| match part {
-            ContentPart::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    (!texts.is_empty()).then(|| texts.join(" "))
-}
-
 /// One source's statement: the full-text ranking when the query holds text, `$1`, and the
 /// cosine ranking over vectors of the query's model, `$4`, each over the rows the read
 /// rule admits for the caller, `$2`, and each to the depth `$5`. `$3` is the query's
@@ -958,6 +956,17 @@ impl<D: DomainServer, E: Embedder + 'static> KnowledgeSearch<D> for PgKnowledge<
         let identity = hub_identity(&context.request)?;
         let caller = KnowledgeCaller::of(&identity, Utc::now())
             .map_err(|error| ErrorData::invalid_request(error.to_string(), None))?;
+        let selected = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, registered)| {
+                query.searches(&registered.collection) && query.matches_types(&registered.types)
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
         let client = context.request.client()?;
         let embedding = embed_query(&*self.embedder, &client, &query)
             .await
@@ -974,10 +983,7 @@ impl<D: DomainServer, E: Embedder + 'static> KnowledgeSearch<D> for PgKnowledge<
         let limit = query.limit.get() as usize;
         let depth = i64::from(RANK_DEPTH * query.limit.get());
         let mut lists = Vec::new();
-        for (index, registered) in self.sources.iter().enumerate() {
-            if !query.searches(&registered.collection) {
-                continue;
-            }
+        for (index, registered) in selected {
             let pool = registered.source.pool(&context.domain);
             let ranked = registered
                 .rank(pool, &caller, text.as_deref(), &embedding, depth)
@@ -1012,6 +1018,15 @@ impl<D: DomainServer, E: Embedder + 'static> KnowledgeSearch<D> for PgKnowledge<
             }
             for (key, hit) in keys.into_iter().zip(hits) {
                 if let Some(hit) = hit {
+                    if hit.collection != registered.collection
+                        || !hit.types.same_types(&registered.types)
+                    {
+                        return Err(ErrorData::internal_error(
+                            "a knowledge hit disagrees with its source declaration",
+                            None,
+                        )
+                        .into());
+                    }
                     found.insert((index, key), hit);
                 }
             }

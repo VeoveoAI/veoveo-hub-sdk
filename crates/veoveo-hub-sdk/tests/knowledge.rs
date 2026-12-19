@@ -114,6 +114,13 @@ fn hit(uri: &str, name: &str) -> KnowledgeHit {
     KnowledgeHit {
         uri: ResourceUri::new(uri).unwrap(),
         collection: collection(name),
+        types: veoveo_hub_sdk::knowledge::KnowledgeTypes::new(vec![
+            veoveo_hub_sdk::ontology::VocabularyIri::new(format!(
+                "https://example.test/types/{name}"
+            ))
+            .unwrap(),
+        ])
+        .unwrap(),
         title: format!("Record {uri}"),
         snippet: Snippet::new("A record"),
         modified_at: None,
@@ -146,10 +153,10 @@ impl<D: DomainServer> KnowledgeSearch<D> for Search {
                 ..item()
             }],
             Some("rejected") => return Err(ToolError::Rejected("the shop is closed".into())),
-            Some("ignores collections") => vec![item(), part()],
+            Some("ignores collections" | "ignores types") => vec![item(), part()],
             _ => [item(), part()]
                 .into_iter()
-                .filter(|hit| query.searches(&hit.collection))
+                .filter(|hit| query.searches(&hit.collection) && query.matches_types(&hit.types))
                 .take(query.limit.get() as usize)
                 .collect(),
         })
@@ -395,10 +402,14 @@ async fn the_search_answers_with_its_hits_and_a_resource_link_each() {
         result["structuredContent"],
         json!({"hits": [
             {"uri": "shop://items/one", "collection": "shop.items",
-             "title": "Record shop://items/one", "snippet": "A record"},
+             "types": ["https://example.test/types/shop.items"], "title": "Record shop://items/one", "snippet": "A record"},
             {"uri": "shop://parts/two", "collection": "shop.parts",
-             "title": "Record shop://parts/two", "snippet": "A record"}
+             "types": ["https://example.test/types/shop.parts"], "title": "Record shop://parts/two", "snippet": "A record"}
         ]})
+    );
+    assert_eq!(
+        result["_meta"][EXTENSION_ID],
+        json!({"revision":1,"layout":"hits"})
     );
     let links: Vec<&Value> = result["content"]
         .as_array()
@@ -410,6 +421,7 @@ async fn the_search_answers_with_its_hits_and_a_resource_link_each() {
     assert_eq!(links[0]["uri"], "shop://items/one");
     assert_eq!(links[0]["name"], "Record shop://items/one");
     assert_eq!(links[1]["uri"], "shop://parts/two");
+    assert_eq!(links[1]["name"], "Record shop://parts/two");
     let long = search(&hub, text("long snippet")).await;
     let snippet = long["result"]["structuredContent"]["hits"][0]["snippet"]
         .as_str()
@@ -451,6 +463,10 @@ async fn a_hit_that_fails_a_check_fails_the_call_instead_of_being_dropped() {
         (
             json!({"parts": [{"type": "text", "text": "ignores collections"}], "collections": ["shop.parts"]}),
             "not one the query names",
+        ),
+        (
+            json!({"parts":[{"type":"text","text":"ignores types"}],"types":["https://example.test/types/shop.parts"]}),
+            "does not match the query's declared types",
         ),
     ] {
         let answer = search(&hub, query.clone()).await;

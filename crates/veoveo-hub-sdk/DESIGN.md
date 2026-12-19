@@ -1542,8 +1542,32 @@ search. Owners with large persistent collections use an indexed source.
 Keep any reuse of document vectors bounded, local to the owner and tied
 to the model, current authority and digest of the exact selected input.
 Never retain query content, transfer credentials, raw documents or hits
-for this purpose. Only an explicit search may cause an embedding call.
+for this purpose. Only an explicit search or an authorized preparation
+of a searchable collection may cause an embedding call.
 Ordinary catalog discovery, descriptions and record reads do no indexing.
+
+### Reusing a complete catalog index
+
+For larger immutable listings, separate document preparation from the
+same ranker. Admit at most 4,096 records and 4,194,304 vector components
+across the index, with the same per-document, total text, dimension and
+batch limits as above. Check the complete input first. Reuse only a
+document vector with the same resource identity, SHA-384 of the exact
+searchable text, embedding checkpoint and dimension in the same scope. Keep only identity and text SHA-384 digests and the vectors.
+A warm preparation embeds one actual document to establish the current
+checkpoint before even an all-reused result. A changed checkpoint rebuilds
+all other documents, and a later checkpoint disagreement refuses the build.
+Prepare changed documents in batches that can observe cancellation and
+progress. Reject a partial, over-budget or inconsistent index. The owner
+publishes a completed index atomically for the matching source revision.
+
+Reconstruct the eligible hits and text under the current read grant on
+each search. Validate the prepared vectors against those documents and
+the single caller-bound query embedding. Run the same text and cosine
+ranking over the whole selection. No document calls belong on this
+read path. A missing or incompatible index is an explicit failure, never
+an empty answer. The owner can share prepared vectors only for a listing
+known to be identical for every authorized reader in the scope.
 
 ## Crate Documents
 

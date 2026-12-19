@@ -71,8 +71,10 @@ pub use search::{
 pub(crate) use search::{INVALID_QUERY, MarkedTemplate, answer, descriptor, mark};
 #[cfg(feature = "server")]
 pub use snapshot::{
-    MAX_SNAPSHOT_DIMENSIONS, MAX_SNAPSHOT_DOCUMENT_BYTES, MAX_SNAPSHOT_RECORDS,
-    MAX_SNAPSHOT_TEXT_BYTES, SnapshotDocument, SnapshotError, rank_snapshot,
+    MAX_PREPARED_COMPONENTS, MAX_PREPARED_RECORDS, MAX_SNAPSHOT_DIMENSIONS,
+    MAX_SNAPSHOT_DOCUMENT_BYTES, MAX_SNAPSHOT_RECORDS, MAX_SNAPSHOT_TEXT_BYTES,
+    PreparationProgress, PreparedSnapshot, SnapshotDocument, SnapshotError, prepare_snapshot,
+    rank_prepared, rank_snapshot,
 };
 
 /// The extension a server declares in `server/discover` exactly when it searches a

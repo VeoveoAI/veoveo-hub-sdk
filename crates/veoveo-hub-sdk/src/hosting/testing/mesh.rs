@@ -89,7 +89,9 @@ struct Route {
     parent: Option<String>,
 }
 
+type Catalog = Arc<dyn Fn(&ExchangedIdentity) -> Vec<rmcp::model::Resource> + Send + Sync>;
 struct Shared {
+    catalog: Option<Catalog>,
     base: url::Url,
     issuer: HubInternalTokenIssuer,
     exchanged: ExchangedTokenVerifier,
@@ -101,6 +103,7 @@ struct Shared {
 
 /// An in-process Hub that routes calls between registered servers.
 pub struct TestMesh {
+    catalog: Option<Catalog>,
     listener: tokio::net::TcpListener,
     base: url::Url,
     servers: BTreeMap<ServerSlug, Registered>,
@@ -120,6 +123,7 @@ impl TestMesh {
         ))
         .expect("a loopback URL");
         Self {
+            catalog: None,
             listener,
             base,
             servers: BTreeMap::new(),
@@ -128,6 +132,13 @@ impl TestMesh {
         }
     }
 
+    /// Supply the Hub's projected resource catalog for each authenticated list.
+    pub fn resource_catalog(
+        &mut self,
+        catalog: impl Fn(&ExchangedIdentity) -> Vec<rmcp::model::Resource> + Send + Sync + 'static,
+    ) {
+        self.catalog = Some(Arc::new(catalog));
+    }
     /// The mesh's origin, where its token endpoint and profile live.
     pub fn base(&self) -> &url::Url {
         &self.base
@@ -229,6 +240,7 @@ impl TestMesh {
     /// Serves the token and MCP endpoints until the returned mesh is dropped.
     pub fn start(self) -> RunningMesh {
         let shared = Arc::new(Shared {
+            catalog: self.catalog,
             base: self.base,
             issuer: HubInternalTokenIssuer::new(
                 TokenIssuer::parse(super::TEST_ISSUER).expect("the test issuer"),
@@ -888,6 +900,24 @@ async fn mcp(
         return (StatusCode::BAD_REQUEST, "not one JSON-RPC message").into_response();
     };
     let method = message["method"].as_str().unwrap_or_default().to_owned();
+    if matches!(method.as_str(), "resources/list" | "server/discover")
+        && identity.permissions.is_empty()
+        && let Some(catalog) = &shared.catalog
+    {
+        let result = if method == "server/discover" {
+            serde_json::json!({"resultType":"complete","supportedVersions":[TEST_PROTOCOL_VERSION],"capabilities":{"resources":{}},"ttlMs":0,"cacheScope":"private"})
+        } else {
+            serde_json::json!({"resultType":"complete","resources":catalog(&identity),"ttlMs":0,"cacheScope":"private"})
+        };
+        let mut response =
+            axum::Json(serde_json::json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+                .into_response();
+        response.headers_mut().insert(
+            "mcp-protocol-version",
+            TEST_PROTOCOL_VERSION.parse().unwrap(),
+        );
+        return response;
+    }
     let message_task = message["params"]["taskId"].as_str().map(str::to_owned);
     let provider_of_permissions = identity
         .permissions

@@ -97,7 +97,12 @@ fn routes<D: DomainServer>() -> Routes<D>
 where
     D::Contract: McpServerContract<Provider = Independent>,
 {
+    use veoveo_hub_sdk::publication::{Okf, Scenarios};
     Routes::builder(RoutePolicy::Authenticated)
+        .ontology_provider(Okf::from_directory("warehouse/definitions"))
+        .ontology_provider(Okf::from_directory("robotics/concepts"))
+        .rhai_scenarios(Scenarios::from_directory("experiments"))
+        .rhai_scenarios(Scenarios::from_directory("lab/benchmarks"))
         .tool::<Produce, _, _>(
             "Create a product",
             RoutePolicy::Authenticated,
@@ -253,7 +258,7 @@ fn host_supplies_capabilities_and_document_descriptors_from_construction() {
     assert!(setup.server_config().capabilities.resources.is_some());
     assert!(setup.server_config().capabilities.completions.is_some());
     assert!(setup.server_config().capabilities.tools.is_some());
-    assert_eq!(setup.resources().len(), 4);
+    assert_eq!(setup.resources().len(), 8);
     assert!(
         setup
             .resources()
@@ -542,4 +547,64 @@ mod security {
         .await
         .expect("serialization redaction test exceeded twenty seconds");
     }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn authored_sources_are_ordinary_registered_mcp_resources() {
+    use serde_json::json;
+    use veoveo_hub_sdk::{
+        hosting::{
+            Hosted,
+            testing::{self, TestHub},
+        },
+        publication::SOURCE,
+    };
+    let hub = TestHub::new(
+        testing::for_domain::<valid::Domain>()
+            .handler(|| Hosted::new(valid::Domain))
+            .build(),
+    );
+    let setup = McpServerSetup::<valid::Contract>::new().unwrap();
+    let extensions = setup
+        .server_config()
+        .capabilities
+        .extensions
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        extensions["ai.veoveo/ontology"]["roles"],
+        json!(["definitions"])
+    );
+    assert!(extensions.contains_key("ai.veoveo/rhai"));
+    let listing = hub.rpc("resources/list", json!({})).await;
+    let mut roots = Vec::new();
+    for item in listing["result"]["resources"].as_array().unwrap() {
+        if item["_meta"][SOURCE] != true {
+            continue;
+        }
+        let uri = &item["uri"];
+        let response = hub.rpc("resources/read", json!({"uri":uri})).await;
+        let contents = &response["result"]["contents"][0];
+        assert_eq!(&contents["uri"], uri, "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(contents["text"].as_str().unwrap()).unwrap();
+        let extension = if body["profile"] == "okf" {
+            "ai.veoveo/ontology"
+        } else {
+            "ai.veoveo/rhai"
+        };
+        assert_eq!(item["_meta"][extension], body);
+        roots.push(body["root"].as_str().unwrap().to_owned());
+    }
+    roots.sort();
+    assert_eq!(
+        roots,
+        [
+            "experiments",
+            "lab/benchmarks",
+            "robotics/concepts",
+            "warehouse/definitions"
+        ]
+    );
 }

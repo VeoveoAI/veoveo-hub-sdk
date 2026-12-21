@@ -433,6 +433,12 @@ impl<D: DomainServer> Routes<D> {
         route.policy.check(&context)?;
         (route.invoke)(domain, request, context).await
     }
+    pub(crate) fn skills(&self) -> &crate::skills::ServerSkills {
+        self.inner
+            .skills
+            .as_ref()
+            .unwrap_or_else(|| D::Contract::skills())
+    }
     pub(crate) fn scoped_skills(&self) -> Option<&crate::skills::ScopedSkills<D>> {
         self.inner.scoped_skills.as_ref()
     }
@@ -452,7 +458,16 @@ impl<D: DomainServer> Routes<D> {
     }
     /// Whether the routes register a Rhai script, context and validator.
     pub(crate) fn has_rhai(&self) -> bool {
-        self.inner
+        self.inner.resources.iter().any(|route| {
+            route.fixed.as_ref().is_some_and(|fixed| {
+                fixed
+                    .descriptor()
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.0.contains_key(crate::rhai::EXTENSION_ID))
+            })
+        }) || self
+            .inner
             .tools
             .values()
             .any(|route| route.resource_meta.contains_key(crate::rhai::EXTENSION_ID))
@@ -470,6 +485,17 @@ impl<D: DomainServer> Routes<D> {
             })
         }) {
             roles.push(OntologyRole::Description);
+        }
+        if self.inner.resources.iter().any(|route| {
+            route.fixed.as_ref().is_some_and(|fixed| {
+                fixed
+                    .descriptor()
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.0.contains_key(crate::ontology::EXTENSION_ID))
+            })
+        }) {
+            roles.push(OntologyRole::Definitions);
         }
         for role in self
             .inner
@@ -614,6 +640,8 @@ pub struct RoutesBuilder<D: DomainServer> {
     prompts: BTreeMap<String, PromptRoute<D>>,
     resources: Vec<ResourceRoute<D>>,
     documents: RoutePolicy,
+    skills: Option<crate::skills::ServerSkills>,
+    skill_tables: Vec<&'static [veoveo_skills::EmbeddedSkill]>,
     scoped_skills: Option<crate::skills::ScopedSkills<D>>,
     uses: Vec<PermissionName>,
     calls_hub: bool,
@@ -635,6 +663,8 @@ impl<D: DomainServer> RoutesBuilder<D> {
             prompts: BTreeMap::new(),
             resources: vec![],
             documents,
+            skills: None,
+            skill_tables: Vec::new(),
             scoped_skills: None,
             uses: vec![],
             calls_hub: false,
@@ -650,7 +680,25 @@ impl<D: DomainServer> RoutesBuilder<D> {
             knowledge: false,
         }
     }
+    /// Add the checked build output of one skills directory. Repeat for more roots.
+    pub fn skills(mut self, table: &'static [veoveo_skills::EmbeddedSkill]) -> Self {
+        self.skill_tables.push(table);
+        self
+    }
     pub fn build(mut self) -> Routes<D> {
+        if !self.skill_tables.is_empty() {
+            assert!(
+                D::Contract::skills().is_empty(),
+                "declare embedded skills in one place"
+            );
+            self.skills = Some(
+                crate::skills::ServerSkills::from_tables(
+                    crate::server_contract::provider_slug::<D::Contract>(),
+                    std::mem::take(&mut self.skill_tables),
+                )
+                .expect("valid skill tables"),
+            );
+        }
         assert!(
             !self.has_origin_entries || self.app_origin.is_some(),
             "full App entries require a registered app origin"
@@ -1279,7 +1327,12 @@ impl<D: DomainServer> RoutesBuilder<D> {
         );
         // Skills are guidance on using the server, read as its documents are; each file
         // has its requirement, so the Hub offers a skill only to a caller who reads all.
-        for uri in <D::Contract as McpServerContract>::skills().file_uris() {
+        for uri in self
+            .skills
+            .as_ref()
+            .unwrap_or_else(|| D::Contract::skills())
+            .file_uris()
+        {
             requirements.resources.insert(
                 veoveo_types::ResourceUri::new(uri).expect("a skill file's address"),
                 self.documents.access(),
@@ -2059,3 +2112,5 @@ pub fn task_result<R: crate::calls::TaskToolCall>(
 ) -> Result<CallToolResult, ErrorData> {
     result(output)
 }
+
+mod publication;

@@ -50,6 +50,39 @@ and includes the fix for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUST
 The SDK's existing HTTP/HTTPS and allowed-origin admission remains in force;
 a parser upgrade confers no routing or caller authority.
 
+## Composing providers
+
+Publish repeatable extension declarations in the server's typed routes.
+A directory declaration is a fixed MCP resource with an extension marker and
+an explicit relative path. Hub supplies trusted serving provenance in discovery.
+An authenticated descriptor identifies an offering. Native reads remain subject
+to the caller's repository grant. No source registry, layout convention or
+additional configuration file is involved. Existing resource descriptions and
+runtime providers retain their own roles.
+
+Compose skill directories through the existing manifest and file handlers.
+Compose independently identified search collections behind one checked search
+tool. A hosted consumer uses delegated MCP discovery and retains partial status.
+A pending provider cannot establish a global negative result.
+
+The [route test](tests/server_contract.rs) lists and reads two OKF roots and
+two scenario roots. Bind `Okf::from_directory` with `ontology_provider` and
+`Scenarios::from_directory` with `rhai_scenarios`. These declarations add the
+definitions role and the Rhai profile. Native description and runtime contracts
+use `ontology` and `rhai`. The extension marker on a fixed resource carries
+`revision`, `profile` and `root`. The provider requests serving provenance with
+`_meta["ai.veoveo/source"] = true`. Only Hub can replace this request with a
+repository, branch, revision, deployment and server. Direct resource reads
+describe the declared directory without conferring a native grant.
+
+Each `skills` call accepts a table rendered by Core's `veoveo_skills::build::render`.
+Compile-time validation and embedding keep runtime filesystem access out of
+the server. Public guidance uses document access. Caller-specific packages
+use `scoped_skills` with an explicit policy. Repeated file addresses fail setup.
+[SearchProviders](src/knowledge/providers.rs) runs the requested collections
+concurrently, checks the full response of each collection, then interleaves
+equal ranks in declaration order before applying the global limit.
+
 ## Domain Contract Ownership
 
 A server's library owns its public models and addresses and exposes them through an

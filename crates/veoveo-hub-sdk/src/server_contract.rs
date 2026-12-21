@@ -155,7 +155,7 @@ impl<C: McpServerContract> McpServerSetup<C> {
         let scheme = C::scheme();
         let mut info = C::server_config();
         let documents = C::documents();
-        let skills = C::skills();
+        let skills = C::Server::routes().skills();
         if info.server_info.name != slug.as_str()
             || documents.server() != slug.as_str()
             || skills.server().is_some_and(|server| *server != slug)

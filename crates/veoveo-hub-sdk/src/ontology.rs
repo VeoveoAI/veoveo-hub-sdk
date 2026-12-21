@@ -77,6 +77,7 @@ pub fn templates_overlap(
 )]
 #[serde(rename_all = "camelCase")]
 pub enum OntologyRole {
+    Definitions,
     Description,
     Metric,
     Concept,
@@ -91,7 +92,7 @@ pub struct OntologyCapability {
     #[schemars(range(min = 1, max = 1))]
     pub revision: u32,
     #[serde(deserialize_with = "deserialize_roles")]
-    #[schemars(length(min = 1, max = 5), extend("uniqueItems" = true))]
+    #[schemars(length(min = 1, max = 6), extend("uniqueItems" = true))]
     pub roles: Vec<OntologyRole>,
 }
 fn deserialize_roles<'de, D: Deserializer<'de>>(
@@ -105,7 +106,7 @@ fn deserialize_roles<'de, D: Deserializer<'de>>(
 }
 fn valid_roles(roles: &[OntologyRole]) -> bool {
     !roles.is_empty()
-        && roles.len() <= 5
+        && roles.len() <= 6
         && roles
             .iter()
             .enumerate()

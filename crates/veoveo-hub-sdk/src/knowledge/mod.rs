@@ -516,3 +516,8 @@ impl KnowledgeResults {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "server")]
+mod providers;
+#[cfg(feature = "server")]
+pub use providers::SearchProviders;

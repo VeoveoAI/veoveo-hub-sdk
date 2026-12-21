@@ -127,6 +127,11 @@ pub trait BearerSource: Send + Sync + 'static {
     /// Drops a caller bearer the Hub no longer admits.
     fn forget_caller(&self) {}
 
+    /// Forget an expired profile exchange before retrying a Hub catalog request.
+    fn forget_hub(&self) {
+        self.forget_caller()
+    }
+
     /// The bearer of requests to the Hub's own routes for the profile, such as
     /// `PUT /selection/{profile}/{server}`: the caller's own bearer, or, for a server's
     /// calls for its caller, a token exchanged for the profile without permissions.
@@ -244,6 +249,7 @@ type Service = RunningService<RoleClient, ClientConfig>;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Route {
     Caller,
+    Hub,
     Provider(ServerSlug),
 }
 
@@ -251,6 +257,7 @@ impl Route {
     async fn bearer(&self, bearers: &dyn BearerSource) -> Result<Bearer, CallError> {
         match self {
             Self::Caller => bearers.caller_bearer().await,
+            Self::Hub => bearers.hub_bearer().await,
             Self::Provider(provider) => bearers.bearer(provider).await,
         }
     }
@@ -258,6 +265,7 @@ impl Route {
     fn forget(&self, bearers: &dyn BearerSource) {
         match self {
             Self::Caller => bearers.forget_caller(),
+            Self::Hub => bearers.forget_hub(),
             Self::Provider(provider) => bearers.forget(provider),
         }
     }
@@ -458,6 +466,12 @@ impl HubClient {
         self.list(catalog::resources).await
     }
 
+    /// The Hub catalog on behalf of the inbound caller. Uses only the server's
+    /// permissionless Hub exchange. Never sends that bearer to an upstream.
+    pub async fn delegated_resources(&self) -> Result<CatalogListing<Resource>, CallError> {
+        self.list_route(&Route::Hub, catalog::resources).await
+    }
+
     /// Every resource template the caller sees, across every page.
     pub async fn resource_templates(&self) -> Result<CatalogListing<ResourceTemplate>, CallError> {
         self.list(catalog::resource_templates).await
@@ -505,12 +519,25 @@ impl HubClient {
             &'a rmcp::service::Peer<RoleClient>,
         ) -> BoxFuture<'a, Result<CatalogListing<T>, CatalogError>>,
     {
-        let connection = self.connection(&Route::Caller).await?;
+        self.list_route(&Route::Caller, listing).await
+    }
+
+    async fn list_route<T, F>(
+        &self,
+        route: &Route,
+        listing: F,
+    ) -> Result<CatalogListing<T>, CallError>
+    where
+        F: for<'a> Fn(
+            &'a rmcp::service::Peer<RoleClient>,
+        ) -> BoxFuture<'a, Result<CatalogListing<T>, CatalogError>>,
+    {
+        let connection = self.connection(route).await?;
         match listing(connection.service.peer()).await {
             Err(CatalogError::Request { error, .. }) if unauthorized(&error) => {
-                Route::Caller.forget(&*self.inner.bearers);
-                self.inner.connections.lock().await.remove(&Route::Caller);
-                let connection = self.connection(&Route::Caller).await?;
+                route.forget(&*self.inner.bearers);
+                self.inner.connections.lock().await.remove(route);
+                let connection = self.connection(route).await?;
                 Ok(listing(connection.service.peer()).await?)
             }
             listed => Ok(listed?),

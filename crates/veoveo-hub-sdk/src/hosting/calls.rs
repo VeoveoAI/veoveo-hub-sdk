@@ -430,6 +430,13 @@ impl BearerSource for ExchangeSource {
         });
     }
 
+    fn forget_hub(&self) {
+        self.calls.forget(&TokenKey {
+            binding: self.binding.clone(),
+            audience: Audience::Hub,
+        });
+    }
+
     /// A token exchanged for the profile without permissions: the Hub's own routes
     /// decide by the caller alone.
     fn hub_bearer(&self) -> BoxFuture<'_, Result<Bearer, CallError>> {

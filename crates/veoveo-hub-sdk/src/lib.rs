@@ -57,6 +57,8 @@ pub mod protocol;
 #[cfg(feature = "server")]
 pub mod public_endpoint;
 #[cfg(feature = "server")]
+pub mod publication;
+#[cfg(feature = "server")]
 pub mod server_contract;
 #[cfg(feature = "server")]
 pub mod subscriptions;

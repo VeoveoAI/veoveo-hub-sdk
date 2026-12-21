@@ -567,3 +567,42 @@ async fn the_search_runs_only_for_a_caller_its_policy_admits() {
     let item = ReadItem { id: "one".into() };
     assert_eq!(item.uri().unwrap().as_str(), "shop://items/one");
 }
+
+shop!(composed, || {
+    use veoveo_hub_sdk::knowledge::SearchProviders;
+    Routes::builder(RoutePolicy::Authenticated)
+        .template::<ReadItem, _, _>(template!("Item", "shop.items"))
+        .template::<ReadPart, _, _>(template!("Part", "shop.parts"))
+        .knowledge(
+            search_policy(),
+            SearchProviders::new(collection("shop.items"), Search)
+                .with(collection("shop.parts"), Search),
+        )
+        .build()
+});
+
+#[tokio::test]
+async fn one_search_routes_to_each_requested_collection_and_checks_each_answer() {
+    let hub = TestHub::new(
+        testing::for_domain::<composed::Domain>()
+            .handler(|| veoveo_hub_sdk::hosting::Hosted::new(composed::Domain))
+            .build(),
+    )
+    .granting([granted()]);
+    let all = search(&hub, text("records")).await;
+    let hits = all["result"]["structuredContent"]["hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["collection"], "shop.items");
+    assert_eq!(hits[1]["collection"], "shop.parts");
+    let mut args = text("records");
+    args["collections"] = json!(["shop.parts"]);
+    let filtered = search(&hub, args).await;
+    assert_eq!(
+        filtered["result"]["structuredContent"]["hits"],
+        json!([hits[1]])
+    );
+    let bad = search(&hub, text("ignores collections")).await;
+    assert_eq!(bad["result"]["isError"], true);
+}

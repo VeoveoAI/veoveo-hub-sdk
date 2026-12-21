@@ -133,7 +133,7 @@ impl MarkedTemplate {
 
 /// Why a search's result cannot leave the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
+pub(super) enum Refusal {
     TooManyHits,
     UnmarkedCollection,
     UnaddressedHit,
@@ -158,7 +158,7 @@ impl fmt::Display for Refusal {
 }
 
 /// The hits as the result that leaves the server, or the check they fail.
-fn checked(
+pub(super) fn checked(
     marked: &[&MarkedTemplate],
     query: &Admitted,
     hits: Vec<KnowledgeHit>,
@@ -187,10 +187,10 @@ fn checked(
 }
 
 /// What the checks keep of a query the search consumes.
-struct Admitted {
-    collections: CollectionSelection,
-    types: KnowledgeTypes,
-    limit: KnowledgeLimit,
+pub(super) struct Admitted {
+    pub(super) collections: CollectionSelection,
+    pub(super) types: KnowledgeTypes,
+    pub(super) limit: KnowledgeLimit,
 }
 
 /// Answers an admitted `query` for `D`'s routes with `search`: refuses a collection the

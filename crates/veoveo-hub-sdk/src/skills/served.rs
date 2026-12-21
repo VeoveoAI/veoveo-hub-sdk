@@ -50,6 +50,17 @@ impl ServerSkills {
         server: ServerSlug,
         table: &'static [EmbeddedSkill],
     ) -> Result<Self, ServerSkillsError> {
+        Self::from_tables(server, [table])
+    }
+
+    /// Compose validated build outputs. Duplicate skill names share an address
+    /// and are rejected even when their contents agree.
+    pub fn from_tables(
+        server: ServerSlug,
+        tables: impl IntoIterator<Item = &'static [EmbeddedSkill]>,
+    ) -> Result<Self, ServerSkillsError> {
+        let mut table: Vec<_> = tables.into_iter().flatten().collect();
+        table.sort_by_key(|s| s.name);
         if server.as_str() == HUB_AUTHORITY {
             return Err(ServerSkillsError::ReservedAuthority(server));
         }
@@ -67,7 +78,9 @@ impl ServerSkills {
                 let uri = SkillUri::of(&server, embedded.name, file.path)
                     .map_err(|error| invalid(format!("{}: {error}", file.path)))?;
                 resources.push(SkillResource::new(uri.as_str(), file.digest, file.size));
-                files.insert(uri.as_str().to_owned(), file);
+                if files.insert(uri.as_str().to_owned(), file).is_some() {
+                    return Err(invalid("duplicate skill file address".into()));
+                }
             }
             let skill_md = SkillUri::of(&server, embedded.name, SKILL_MD)
                 .map_err(|error| invalid(error.to_string()))?;
@@ -203,6 +216,21 @@ mod tests {
         frontmatter: r#"{"name":"watch","description":"Watch builds.","metadata":{"audience":"agents"}}"#,
         files: &FILES,
     }];
+
+    #[test]
+    fn skills_from_two_directories_share_the_normal_file_addresses() {
+        static MORE: [EmbeddedSkill; 1] = [EmbeddedSkill {
+            name: "build",
+            frontmatter: r#"{"name":"build","description":"Build the project."}"#,
+            files: &FILES,
+        }];
+        let server = ServerSlug::parse("console").unwrap();
+        let both =
+            ServerSkills::from_tables(server.clone(), [TABLE.as_slice(), MORE.as_slice()]).unwrap();
+        assert_eq!(both.skills().len(), 2);
+        assert_eq!(both.file_uris().count(), 4);
+        assert!(ServerSkills::from_tables(server, [TABLE.as_slice(), TABLE.as_slice()]).is_err());
+    }
 
     fn skills() -> ServerSkills {
         ServerSkills::embedded(ServerSlug::parse("console").unwrap(), &TABLE).unwrap()

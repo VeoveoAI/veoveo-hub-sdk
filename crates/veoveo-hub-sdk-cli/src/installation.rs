@@ -60,6 +60,9 @@ enum Action {
         /// Step to reconcile. Repeat for multiple steps.
         #[arg(long = "step", required = true)]
         steps: Vec<String>,
+        /// Only start existing, stopped always-on sandboxes. Refuse other changes.
+        #[arg(long)]
+        start_stopped: bool,
     },
     /// Check the operator's existing Hub identity files.
     IdentityCheck,
@@ -88,13 +91,23 @@ impl Action {
                 ];
             }
             Self::Plan { steps } => ("plan", steps),
-            Self::Apply { steps } | Self::Recover { steps } => ("apply", steps),
+            Self::Apply { steps } | Self::Recover { steps, .. } => ("apply", steps),
             Self::IdentityCheck => {
                 return ["identity", "hub", "--check"].map(OsString::from).into();
             }
             Self::Versions => unreachable!("versions reads the public lock locally"),
         };
         std::iter::once(verb.into())
+            .chain(
+                matches!(
+                    self,
+                    Self::Recover {
+                        start_stopped: true,
+                        ..
+                    }
+                )
+                .then(|| "--start-stopped".into()),
+            )
             .chain(steps.iter().map(|step| format!("--step={step}").into()))
             .collect()
     }
@@ -196,6 +209,7 @@ enum CheckName {
     Kubernetes,
     #[serde(rename = "openshell")]
     OpenShell,
+    Sandbox,
     Hub,
     Nodes,
     NodeFilesystem,
@@ -223,6 +237,8 @@ enum CheckCode {
     Differences,
     DifferencesAndUnreadable,
     NotReady,
+    RuntimeTerminated,
+    Stopped,
     DiskPressure,
     MemoryPressure,
     PidPressure,
@@ -245,6 +261,9 @@ impl CheckCode {
             }
             Self::InsufficientCapacity | Self::DiskPressure => {
                 "Provide more available filesystem capacity before starting work."
+            }
+            Self::RuntimeTerminated | Self::Stopped => {
+                "Review veoveo installation plan --step <step>. If the sandbox should run, use veoveo installation recover --step <step> --start-stopped."
             }
             Self::NotReady | Self::MemoryPressure | Self::PidPressure | Self::Unhealthy => {
                 "Inspect the affected node or workload and restore readiness."
@@ -298,6 +317,8 @@ struct Check {
     elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     node: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -424,6 +445,7 @@ fn validate_report(action: &str, report: &InstallerReport) -> Result<()> {
             };
             ensure!(
                 check.name == CheckName::Comparison
+                    && check.sandbox.is_none()
                     && check.code == code
                     && step > 0
                     && steps.insert(step),
@@ -493,10 +515,29 @@ fn validate_report(action: &str, report: &InstallerReport) -> Result<()> {
                     },
             "the installer diagnostic outcome disagrees with its checks"
         );
+        let mut sandboxes = std::collections::BTreeSet::new();
         for check in &report.checks {
+            if check.name == CheckName::Sandbox {
+                ensure!(
+                    matches!((check.step, check.sandbox), (Some(1..), Some(1..)))
+                        && sandboxes.insert((check.step, check.sandbox))
+                        && check.node.is_none()
+                        && check.route.is_none(),
+                    "the installer returned invalid sandbox positions"
+                );
+            } else {
+                ensure!(
+                    check.step.is_none()
+                        && check.sandbox.is_none()
+                        && !matches!(
+                            check.code,
+                            CheckCode::RuntimeTerminated | CheckCode::Stopped
+                        ),
+                    "the installer returned a misplaced sandbox diagnostic"
+                );
+            }
             ensure!(
                 check.counts.is_none()
-                    && check.step.is_none()
                     && check.name != CheckName::Comparison
                     && !matches!(
                         check.code,
@@ -518,6 +559,7 @@ fn validate_report(action: &str, report: &InstallerReport) -> Result<()> {
                             | CheckName::LocalTools
                             | CheckName::Kubernetes
                             | CheckName::OpenShell
+                            | CheckName::Sandbox
                             | CheckName::Hub
                     ),
                     "the installer returned an unsupported doctor check"
@@ -573,6 +615,42 @@ fn report(action: &str, status: ExitStatus, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn explicit_recovery_restricts_apply_to_starts() {
+        let action = Action::Recover {
+            steps: vec!["workloads".into()],
+            start_stopped: true,
+        };
+        assert_eq!(
+            action.installer_arguments(),
+            ["apply", "--start-stopped", "--step=workloads"]
+        );
+    }
+
+    #[test]
+    fn diagnostics_require_unique_scoped_sandbox_positions() {
+        let check = json!({"name":"sandbox","code":"runtime_terminated","elapsedMs":3,"step":5,"sandbox":1});
+        let valid = |checks: Value| {
+            let report: InstallerReport = serde_json::from_value(
+                json!({"action":"doctor","status":1,"outcome":"failed","checks":checks}),
+            )
+            .unwrap();
+            validate_report("doctor", &report).is_ok()
+        };
+        assert!(valid(json!([check])));
+        assert!(!valid(json!([check, check])));
+        for (field, value) in [
+            ("step", json!(0)),
+            ("sandbox", Value::Null),
+            ("name", json!("hub")),
+        ] {
+            let mut invalid = check.clone();
+            invalid[field] = value;
+            assert!(!valid(json!([invalid])));
+        }
+    }
 
     #[test]
     fn recovery_passes_only_the_named_step_in_one_argument() {
@@ -581,6 +659,7 @@ mod tests {
             private: Some("private dir".into()),
             installer: Some("chosen-installer".into()),
             action: Action::Recover {
+                start_stopped: false,
                 steps: vec!["first".into(), "--next".into()],
             },
         };

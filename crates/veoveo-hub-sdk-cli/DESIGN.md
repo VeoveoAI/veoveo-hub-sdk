@@ -144,6 +144,14 @@ A plan exits 0 for matching state, 2 for differences, 3 for unreadable state, 4 
 both, and 1 when it cannot start. A failed comparison alone does not establish drift.
 `installation apply` explicitly calls `apply`. `installation recover` calls `apply`
 only for its required `--step` arguments to reconcile those steps.
+`recover --step <step> --start-stopped` restricts apply to starting existing
+stopped platform sandboxes with matching configuration. The installer rejects
+other changes in that mode. Ordinary apply and recover leave stops in place.
+Doctor and preflight include a separate gateway readiness check for each
+declared platform sandbox, with one-based step and sandbox positions. A
+terminated runtime or stopped sandbox directs the operator to review the
+scoped plan before deliberately starting it. The CLI rejects invalid positions
+and does not forward gateway messages in JSON.
 `installation identity-check` delegates to `identity hub --check`.
 
 The operator supplies an installer with `--installer` or `VEOVEO_INSTALLER`, or the
@@ -212,7 +220,11 @@ a fresh human-approved native Lore device flow.
 
 ### Diagnostics and automation
 
-`doctor` keeps the inexpensive connection and MCP discovery check. `doctor --all`
+`doctor` keeps the inexpensive connection and MCP discovery check. Both modes
+report the count and the Hub's typed server, surface and reason for each missing
+provider. A partial catalog remains usable through `tools` and fails the discovery
+check in both modes. A route in `status` describes selection only.
+`doctor --all`
 reports connection selection, authenticated Hub discovery, capability availability,
 working-tree binding, native Lore sign-in and native repository visibility as separate
 checks with elapsed milliseconds, outcome and next action. The repository is the

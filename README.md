@@ -175,6 +175,13 @@ component lock directly. A plan exits 0 when state matches, 2 for differences,
 3 for unreadable state, 4 when both occur, and 1 when planning fails. Review
 the diagnostic checks and the human-readable plan before making changes.
 
+If a host outage leaves an always-on platform sandbox stopped, check
+`installation doctor` and review `installation plan --step <step>`. When
+the stop was unintended, `installation recover --step <step> --start-stopped`
+starts matching stopped sandboxes and refuses other changes. Use `veoveo doctor`
+afterward to verify MCP discovery. Its report identifies missing providers by
+server, surface and reason even when other providers return tools successfully.
+
 Projects that use only the CLI package's Rust library can declare it with
 `default-features = false` to exclude the executable and native Lore dependency.
 

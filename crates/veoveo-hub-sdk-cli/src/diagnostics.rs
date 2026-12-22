@@ -190,6 +190,13 @@ pub async fn all(hub: &mut HubArgs, explicit_repository: Option<String>) -> Resu
     }
 }
 
+pub(crate) fn discovery_detail(
+    tools: usize,
+    discovery: &veoveo_hub_sdk::hub::HubDiscovery,
+) -> Value {
+    json!({"tools":tools, "providerFailures":discovery.failures.len(),"failures":discovery.failures})
+}
+
 async fn check_hub(access: &HubAccess, checks: &mut Vec<Check>) {
     let started = Instant::now();
     // A real authenticated MCP listing establishes both admission and discovery.
@@ -205,7 +212,7 @@ async fn check_hub(access: &HubAccess, checks: &mut Vec<Check>) {
                 started,
                 json!({"verified": true}),
             ));
-            let detail = json!({"tools": listing.items.len(), "providerFailures": listing.discovery.failures.len()});
+            let detail = discovery_detail(listing.items.len(), &listing.discovery);
             let mut discovery = if listing.discovery.failures.is_empty() {
                 Check::passed("mcp_discovery", started, detail.clone())
             } else {
@@ -432,4 +439,23 @@ async fn native_probe(
         "native diagnostic result did not match its exit status"
     );
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_discovery_reports_the_missing_provider_and_surface() {
+        let failures = json!([{"server":"sample","surface":"tools","code":"upstream_unavailable"}]);
+        let discovery = serde_json::from_value(json!({"failures":failures})).unwrap();
+        let detail = discovery_detail(7, &discovery);
+        assert_eq!(detail["tools"], 7);
+        assert_eq!(detail["providerFailures"], 1);
+        assert_eq!(detail["failures"], failures);
+        assert_eq!(
+            discovery_detail(0, &Default::default())["failures"],
+            json!([])
+        );
+    }
 }

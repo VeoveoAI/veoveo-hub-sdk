@@ -109,12 +109,20 @@ pub async fn doctor(hub: &mut HubArgs) -> Result<()> {
         result["checks"]["hub"] = json!(access.hub.origin().ascii_serialization());
         result["checks"]["profile"] = json!(access.profile);
         let listing = access.client().await?.tools().await?;
-        result["checks"]["mcp"] = json!({"tools": listing.items.len(), "providerFailures": listing.discovery.failures.len()});
-        Ok::<_, anyhow::Error>(())
-    }).await.context("timed out checking the Hub's MCP capabilities").and_then(|check| check);
+        result["checks"]["mcp"] =
+            crate::diagnostics::discovery_detail(listing.items.len(), &listing.discovery);
+        Ok::<_, anyhow::Error>(!listing.discovery.failures.is_empty())
+    })
+    .await
+    .context("timed out checking the Hub's MCP capabilities")
+    .and_then(|check| check);
+    let partial = matches!(check, Ok(true));
     if let Err(error) = &check {
         result["status"] = json!(1);
         result["error"] = automation::error_value(error, true);
+    } else if partial {
+        result["status"] = json!(1);
+        result["error"] = json!({"code":"provider_discovery_failed", "message":"Some providers could not list tools.", "retryable":true, "nextAction":"Check the affected providers in veoveo factory list or veoveo installation doctor."});
     }
     if hub.json {
         print_json(&result)?;
@@ -126,7 +134,10 @@ pub async fn doctor(hub: &mut HubArgs) -> Result<()> {
             eprintln!("{error}");
         }
     }
-    check.map_err(|_| CommandExit(1).into())
+    if partial || check.is_err() {
+        return Err(CommandExit(1).into());
+    }
+    Ok(())
 }
 
 pub async fn capabilities(hub: &HubArgs, filter: Option<String>, schema: bool) -> Result<()> {

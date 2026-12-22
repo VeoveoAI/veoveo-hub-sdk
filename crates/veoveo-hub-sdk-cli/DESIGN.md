@@ -179,7 +179,7 @@ and Console. The binary installs the Hub and Lore TLS profiles before using thos
 | Command | Behavior |
 |---|---|
 | `lore repositories` | Lists accessible repositories through `GET /lore/repositories` from a standalone client. A Computer uses `repo__list_files` with empty arguments through its existing MCP profile. |
-| `lore create <name>`, `lore share <repository>` | Creates or shares a repository with the Hub Console tool and the caller’s existing grant. |
+| `lore create <name>`, `lore share <repository>` | Creates or shares a repository with the Hub Console tool and the caller’s existing grant. Sharing takes the person’s sign-in email or a group name. Reject obvious principal identifiers locally with a correction that omits the supplied identity. The Hub resolves the recipient and checks authority. |
 | `lore login`, `lore logout` | Uses Lore’s native login and logout. A working tree supplies its native remote. Outside one, logout uses an explicit issuer or the explicitly configured Hub’s /oauth issuer. Logout removes all identities for that issuer unless `--user` selects one. |
 | `lore clone <url-or-repository> [directory]` | Clones an explicit secure native URL or resolves a repository ID or exact unambiguous name from the Hub catalog and appends its ID to the configured Lore server URL. An exact 32-digit hexadecimal ID can be used without consulting the catalog. A materialized clone uses Lore's offline preparation to cache the metadata needed to stage and commit locally. |
 | `lore init [directory]` | Creates an offline repository and its ordinary working tree. An explicit `--remote <repository-url>` creates a native repository there and sets it as the working tree’s remote. |

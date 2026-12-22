@@ -140,9 +140,16 @@ enum LoreCommand {
     Share {
         /// The repository's ID.
         repository: String,
-        #[arg(long, required_unless_present = "group", conflicts_with = "group")]
+        /// The person's sign-in email. The Hub resolves the account.
+        #[arg(
+            long,
+            value_name = "EMAIL",
+            required_unless_present = "group",
+            conflicts_with = "group"
+        )]
         person: Option<String>,
-        #[arg(long, required_unless_present = "person")]
+        /// The name of a group in the current tenant.
+        #[arg(long, value_name = "NAME", required_unless_present = "person")]
         group: Option<String>,
         #[arg(value_enum)]
         access: platform::ShareAccess,
@@ -308,6 +315,17 @@ enum BranchCommand {
     },
 }
 
+fn check_share_recipient(address: &str) -> Result<()> {
+    ensure!(
+        !address.contains("://")
+            && address.rsplit_once('@').is_some_and(|(name, domain)| {
+                !name.trim().is_empty() && !domain.trim().is_empty()
+            }),
+        "Use the person's sign-in email for --person. Use --group for a group name."
+    );
+    Ok(())
+}
+
 pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     match &mut args.command {
         LoreCommand::Repositories => {
@@ -352,6 +370,9 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
             group,
             access,
         } => {
+            if let Some(address) = person {
+                check_share_recipient(address)?;
+            }
             return platform::share_repository(
                 hub,
                 std::mem::take(repository),
@@ -1976,6 +1997,20 @@ impl OutputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_guides_people_to_sign_in_emails_without_echoing_the_recipient() {
+        check_share_recipient("person+work@example.org").unwrap();
+        for wrong in [
+            "https://issuer.example#person@example.org",
+            "actor-id",
+            "person@",
+        ] {
+            let error = check_share_recipient(wrong).unwrap_err().to_string();
+            assert!(error.contains("sign-in email"));
+            assert!(!error.contains(wrong));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

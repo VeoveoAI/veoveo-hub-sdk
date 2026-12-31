@@ -9,7 +9,7 @@ use url::Url;
 use veoveo_hub_sdk::{
     HubProfileId,
     client::{CallError, CatalogListing, HubClient},
-    hub::HubToolName,
+    hub::{HubDiscovery, HubToolName},
     skills::SkillUri,
 };
 use veoveo_hub_sdk_cli::{
@@ -154,17 +154,24 @@ enum Command {
     Hub(HubCommand),
 }
 
+#[derive(Args)]
+struct ListingArgs {
+    /// Print a JSON envelope containing the original items, completeness and discovery failures.
+    #[arg(long)]
+    coverage: bool,
+}
+
 /// The commands that act as the caller through the Hub.
 #[derive(Subcommand)]
 enum HubCommand {
     /// List the tools the caller sees, with their input schemas.
-    Tools,
+    Tools(ListingArgs),
     /// List the resources and resource templates the caller sees.
-    Resources,
+    Resources(ListingArgs),
     /// List the prompts the caller sees.
-    Prompts,
+    Prompts(ListingArgs),
     /// List the skills the caller sees, by the address of each skill's SKILL.md.
-    Skills,
+    Skills(ListingArgs),
     /// Show one skill: its frontmatter and the manifest of its files, each read with `read`.
     Skill { uri: String },
     /// Read one resource.
@@ -408,10 +415,10 @@ impl Command {
                 | platform::FactoryCommand::Logs { .. },
             )
             | Self::Hub(
-                HubCommand::Tools
-                | HubCommand::Resources
-                | HubCommand::Prompts
-                | HubCommand::Skills
+                HubCommand::Tools(_)
+                | HubCommand::Resources(_)
+                | HubCommand::Prompts(_)
+                | HubCommand::Skills(_)
                 | HubCommand::Skill { .. }
                 | HubCommand::Read { .. }
                 | HubCommand::Tasks(TasksCommand::Get { .. }),
@@ -812,8 +819,12 @@ async fn logout(hub: &HubArgs) -> Result<()> {
 
 async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> {
     match command {
-        HubCommand::Tools => {
-            let tools = listed(client.tools().await?);
+        HubCommand::Tools(args) => {
+            let listing = client.tools().await?;
+            if args.coverage {
+                return print_json(&covered(listing.items, listing.discovery));
+            }
+            let tools = listed(listing);
             if json {
                 return print_json(&tools);
             }
@@ -830,9 +841,18 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
             }
             Ok(())
         }
-        HubCommand::Resources => {
-            let resources = listed(client.resources().await?);
-            let templates = listed(client.resource_templates().await?);
+        HubCommand::Resources(args) => {
+            let resources = client.resources().await?;
+            let templates = client.resource_templates().await?;
+            if args.coverage {
+                let mut discovery = resources.discovery;
+                discovery.merge(templates.discovery);
+                let items =
+                    serde_json::json!({"resources":resources.items,"templates":templates.items});
+                return print_json(&covered(items, discovery));
+            }
+            let resources = listed(resources);
+            let templates = listed(templates);
             if json {
                 return print_json(
                     &serde_json::json!({ "resources": resources, "templates": templates }),
@@ -854,8 +874,12 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
             }
             Ok(())
         }
-        HubCommand::Prompts => {
-            let prompts = listed(client.prompts().await?);
+        HubCommand::Prompts(args) => {
+            let listing = client.prompts().await?;
+            if args.coverage {
+                return print_json(&covered(listing.items, listing.discovery));
+            }
+            let prompts = listed(listing);
             if json {
                 return print_json(&prompts);
             }
@@ -868,8 +892,12 @@ async fn run(client: &HubClient, command: HubCommand, json: bool) -> Result<()> 
             }
             Ok(())
         }
-        HubCommand::Skills => {
-            let skills = listed(client.skills_listing().await?);
+        HubCommand::Skills(args) => {
+            let listing = client.skills_listing().await?;
+            if args.coverage {
+                return print_json(&covered(listing.items, listing.discovery));
+            }
+            let skills = listed(listing);
             if json {
                 return print_json(&skills);
             }
@@ -974,6 +1002,21 @@ async fn tasks(client: &HubClient, command: TasksCommand, json: bool) -> Result<
 }
 
 /// A listing's items, after telling the reader which servers it misses.
+#[derive(serde::Serialize)]
+struct Covered<T> {
+    items: T,
+    complete: bool,
+    discovery: HubDiscovery,
+}
+
+fn covered<T>(items: T, discovery: HubDiscovery) -> Covered<T> {
+    Covered {
+        items,
+        complete: discovery.is_empty(),
+        discovery,
+    }
+}
+
 fn listed<T>(listing: CatalogListing<T>) -> Vec<T> {
     for failure in &listing.discovery.failures {
         eprintln!(
@@ -1070,6 +1113,22 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_keeps_items_distinct_from_completeness() {
+        let partial: HubDiscovery = serde_json::from_value(serde_json::json!({
+            "failures": [{"server":"lab","surface":"tools","code":"discovery_pending"}]
+        }))
+        .unwrap();
+        let report = serde_json::to_value(covered(["healthy"], partial)).unwrap();
+        assert_eq!(report["items"][0], "healthy");
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["discovery"]["failures"][0]["server"], "lab");
+        assert!(covered(Vec::<String>::new(), HubDiscovery::default()).complete);
+        for command in ["tools", "resources", "skills", "prompts"] {
+            assert!(Cli::try_parse_from(["veoveo", "--json", command, "--coverage"]).is_ok());
+        }
+    }
 
     #[test]
     fn command_graph_and_diff_options_are_unambiguous() {

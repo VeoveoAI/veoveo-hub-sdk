@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde::Serialize;
 use serde_json::{Value, json};
 use veoveo_hub_sdk::{
@@ -88,9 +88,8 @@ pub async fn ask_with_tasks(
     mut observe: impl FnMut(&Step),
     observe_task: impl Fn(&str) + Clone + Send + 'static,
 ) -> Result<Transcript> {
-    let tools = client.tools().await?.items;
-    let functions: Vec<Value> = tools.iter().map(function).collect();
-    let mut messages = vec![Message::system(instructions()), Message::user(request)];
+    let system = instructions();
+    let mut messages = vec![Message::system(&system), Message::user(request)];
     let mut transcript = Transcript {
         request: request.to_owned(),
         model: model.model.clone(),
@@ -100,6 +99,15 @@ pub async fn ask_with_tasks(
         usage: Vec::new(),
     };
     for _ in 0..limits.max_turns {
+        let listing = client.tools().await?;
+        messages[0] = if listing.is_complete() {
+            Message::system(&system)
+        } else {
+            Message::system(format!(
+                "{system} Tool discovery is incomplete. Use available tools and report any gaps. Absence from this list does not prove a tool is unavailable."
+            ))
+        };
+        let functions: Vec<Value> = listing.items.iter().map(function).collect();
         let completion = model.complete(&messages, &functions).await?;
         transcript.usage.push(completion.usage);
         let calls = completion.message.tool_calls.clone();
@@ -117,6 +125,7 @@ pub async fn ask_with_tasks(
         for call in calls {
             let step = run(
                 client,
+                &listing.items,
                 &call.function.name,
                 &call.function.arguments,
                 limits,
@@ -135,6 +144,7 @@ pub async fn ask_with_tasks(
 /// back as an error result for the model to read.
 async fn run(
     client: &HubClient,
+    offered: &[Tool],
     tool: &str,
     arguments: &str,
     limits: Limits,
@@ -146,6 +156,14 @@ async fn run(
         serde_json::from_str::<JsonObject>(arguments)
     };
     let (arguments, outcome) = match parsed {
+        Ok(object) if !current_tool(offered, &client.tools().await?.items, tool) => {
+            return Ok(Step {
+                tool: tool.to_owned(),
+                arguments: Value::Object(object),
+                is_error: true,
+                result: json!({"isError":true,"error":"This tool is absent or changed. No call was made. Review the current tool list."}),
+            });
+        }
         Ok(object) => (
             Value::Object(object.clone()),
             call(client, tool, object, limits, observe_task).await,
@@ -240,4 +258,41 @@ pub fn result_value(result: &CallToolResult) -> Value {
         value["structuredContent"] = structured.clone();
     }
     value
+}
+
+fn current_tool(offered: &[Tool], current: &[Tool], name: &str) -> bool {
+    fn unique<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Tool> {
+        let mut matched = tools.iter().filter(|tool| tool.name == name);
+        let first = matched.next()?;
+        matched.next().is_none().then_some(first)
+    }
+    match (unique(offered, name), unique(current, name)) {
+        (Some(before), Some(now)) => before == now,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_requires_the_same_unique_tool_before_dispatch() {
+        let tool = |kind| {
+            serde_json::from_value::<Tool>(json!({
+            "name":"lab__measure","inputSchema":{"type":"object","properties":{"x":{"type":kind}}}
+        })).unwrap()
+        };
+        let old = [tool("string")];
+        let new = [tool("number")];
+        assert!(current_tool(&old, &old, "lab__measure"));
+        assert!(!current_tool(&old, &new, "lab__measure"));
+        assert!(!current_tool(&old, &[], "lab__measure"));
+        assert!(!current_tool(&[], &new, "lab__measure"));
+        assert!(!current_tool(
+            &old,
+            &[tool("string"), tool("string")],
+            "lab__measure"
+        ));
+    }
 }

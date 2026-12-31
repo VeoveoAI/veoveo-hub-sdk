@@ -389,7 +389,12 @@ server the name namespaces; listings, reads and Task reads and cancellations by
 identifier use one connection for the caller's profile-wide requests. Catalog listings,
 including `skills`, print the entries the Hub returned and report its authorized
 server-level discovery failures on standard error, even when they arrive on a later
-page. `skills --json` keeps its array of entries on standard output. Grant-based
+page. `skills --json` keeps its array of entries on standard output. For
+`tools`, `resources`, `prompts` and `skills`, opt into `--coverage` to receive
+a JSON object with `items` (the existing JSON value), `complete` and the
+Hub's `discovery` metadata. Merge all pages and both resource surfaces.
+An empty complete result and a partial result remain distinguishable even
+with standard error redirected. Grant-based
 omissions are silent. Token and assertion values never reach
 output or `Debug` formatting.
 
@@ -490,6 +495,12 @@ an unreachable token endpoint, `logout`'s revocation and the binary's own
 
 `ask` sends the model a system message that names the installation's tools as the way
 to act and states the current UTC time, then the request. Each turn is one completion.
+Refresh the caller's tool list for every completion. A partial list still offers
+usable tools, with an explicit warning in that turn's instructions. Before each
+dispatch check that the current descriptor still matches the one offered.
+A removed, renamed, changed or unoffered tool returns a refusal to the model,
+without invoking it. Never replay a previous call on a catalog change.
+The Hub still authenticates, selects and authorizes every invocation.
 The model's tool calls in a turn run in order, each through the Hub as the caller,
 and their results return to the model as JSON holding `isError`, the text and resource
 links of the content and the `structuredContent`. The loop stops when the model answers

@@ -52,6 +52,13 @@ a parser upgrade confers no routing or caller authority.
 
 ## Composing providers
 
+For each capability, start with the selected provider's admitted MCP
+declarations for the caller. A server that aggregates other providers uses
+the same discovery contract through delegation. A consumer cannot add a
+provider, root or operation by inspecting accessible storage, configuration
+or a successful call to a different tool. This applies equally to read-only
+pickers, search indexes and executable actions.
+
 Publish repeatable extension declarations in the server's typed routes.
 A directory declaration is a fixed MCP resource with an extension marker and
 an explicit relative path. Hub supplies trusted serving provenance in discovery.
@@ -65,15 +72,20 @@ Compose independently identified search collections behind one checked search
 tool. A hosted consumer uses delegated MCP discovery and retains partial status.
 A pending provider cannot establish a global negative result.
 
-The [route test](tests/server_contract.rs) lists and reads two OKF roots and
-two scenario roots. Bind `Okf::from_directory` with `ontology_provider` and
-`Scenarios::from_directory` with `rhai_scenarios`. These declarations add the
-definitions role and the Rhai profile. Native description and runtime contracts
-use `ontology` and `rhai`. The extension marker on a fixed resource carries
-`revision`, `profile` and `root`. The provider requests serving provenance with
+The extension marker on a fixed resource describes its publication.
+The provider requests serving provenance with
 `_meta["ai.veoveo/source"] = true`. Only Hub can replace this request with a
 repository, branch, revision, deployment and server. Direct resource reads
 describe the declared directory without conferring a native grant.
+
+The [fixed-resource builder](src/hosting/routes/publication.rs) accepts a
+typed [Publication](src/publication.rs). The domain contract owns its metadata
+key, payload, address segments and validation. The builder derives an address
+in the publisher's scheme, serves the same JSON as the marker and requests
+Hub provenance. Only a typed definition source declares the definitions role.
+Only the script tool's registered validator link establishes Rhai hosting.
+A reader distinguishes an unrelated resource from a malformed or unsupported
+publication and preserves incomplete coverage in the latter case.
 
 Each `skills` call accepts a table rendered by Core's `veoveo_skills::build::render`.
 Compile-time validation and embedding keep runtime filesystem access out of
@@ -84,6 +96,14 @@ concurrently, checks the full response of each collection, then interleaves
 equal ranks in declaration order before applying the global limit.
 
 ## Domain Contract Ownership
+
+Follow [one owner for each decision](https://github.com/VeoveoAI/veoveo-docs/blob/main/ARCHITECTURE.md#one-owner-for-each-decision).
+The consuming design identifies which contract establishes each result and
+what remains available when that contract cannot answer. A typed call and
+its `.uses` entry establish how to request a particular operation. They
+cannot turn a file read into publication, a listing into permission to
+act, or a submitted Task into a completed result. Extend the owning
+contract when a consumer needs a decision it cannot obtain.
 
 A server's library owns its public models and addresses and exposes them through an
 isolated `contract` feature that builds with default features disabled. Consumers
@@ -1692,6 +1712,10 @@ shared descriptors, schemas and immutable bounded pages. Ordinary component and
 integration tests exercise current authorization, indexed queries, mutation,
 response byte/time limits, forwarded-token rejection, readiness and transport.
 Dynamic properties are not certified by marker traits or owner declarations.
+Consumer tests keep a plausible substitute available while the deciding
+provider refuses, changes or withdraws its answer. Check both the visible
+result and the calls made to the owner. See the
+[feature checks](https://github.com/VeoveoAI/veoveo-docs/blob/main/QUALIFICATION_CHECKLIST.md#checks-for-every-feature).
 Core state remains behind the SDK/runtime APIs; each server keeps
 `testing::assert_sql_confined` in its tests.
 

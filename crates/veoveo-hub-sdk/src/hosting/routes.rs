@@ -458,19 +458,12 @@ impl<D: DomainServer> Routes<D> {
     }
     /// Whether the routes register a Rhai script, context and validator.
     pub(crate) fn has_rhai(&self) -> bool {
-        self.inner.resources.iter().any(|route| {
-            route.fixed.as_ref().is_some_and(|fixed| {
-                fixed
-                    .descriptor()
-                    .meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.0.contains_key(crate::rhai::EXTENSION_ID))
-            })
-        }) || self
-            .inner
-            .tools
-            .values()
-            .any(|route| route.resource_meta.contains_key(crate::rhai::EXTENSION_ID))
+        self.inner.tools.values().any(|route| {
+            route
+                .resource_meta
+                .get(crate::rhai::EXTENSION_ID)
+                .is_some_and(|link| link.validation_tool.is_some())
+        })
     }
     pub(crate) fn ontology_capability(&self) -> Option<crate::ontology::OntologyCapability> {
         use crate::ontology::{OntologyCapability, OntologyRole};
@@ -486,15 +479,7 @@ impl<D: DomainServer> Routes<D> {
         }) {
             roles.push(OntologyRole::Description);
         }
-        if self.inner.resources.iter().any(|route| {
-            route.fixed.as_ref().is_some_and(|fixed| {
-                fixed
-                    .descriptor()
-                    .meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.0.contains_key(crate::ontology::EXTENSION_ID))
-            })
-        }) {
+        if self.inner.definitions {
             roles.push(OntologyRole::Definitions);
         }
         for role in self
@@ -655,6 +640,7 @@ pub struct RoutesBuilder<D: DomainServer> {
     viewer: Option<ViewerDeclaration>,
     content: Option<ContentDeclaration>,
     knowledge: bool,
+    definitions: bool,
 }
 impl<D: DomainServer> RoutesBuilder<D> {
     fn new(documents: RoutePolicy) -> Self {
@@ -678,6 +664,7 @@ impl<D: DomainServer> RoutesBuilder<D> {
             viewer: None,
             content: None,
             knowledge: false,
+            definitions: false,
         }
     }
     /// Add the checked build output of one skills directory. Repeat for more roots.

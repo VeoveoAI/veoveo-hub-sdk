@@ -22,6 +22,13 @@ rules.
 
 A server's operational surface crosses one protocol boundary: MCP.
 
+Apply [provider composition](../../DESIGN.md#composing-providers) to what a
+view offers, including links, suggestions and empty states. A linked tool
+can still implement a bypass if it constructs choices the owning provider
+never offered. Compare the view and its tool results with the selected
+provider's declarations under the same caller. An empty or incomplete
+list must not make the App search elsewhere for undeclared contributions.
+
 - **Reads are resources.** Domain state an operator or app needs is a `{slug}://…`
   resource, with templates for addressable entities.
 - **Changes are tools.** Administrative writes are ordinary MCP tools, scope-gated inside

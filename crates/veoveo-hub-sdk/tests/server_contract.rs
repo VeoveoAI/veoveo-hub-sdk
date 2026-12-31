@@ -93,16 +93,28 @@ static FOREIGN: LazyLock<ServerDocs> = LazyLock::new(|| documents("foreign"));
 static EMPTY: LazyLock<ServerDocs> = LazyLock::new(|| ServerDocs::new(Independent::slug()));
 static BLANK: LazyLock<ServerDocs> =
     LazyLock::new(|| documents("independent").with_doc("extra", "Extra", " "));
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Example {
+    label: String,
+}
+impl veoveo_hub_sdk::publication::Publication for Example {
+    const EXTENSION: &'static str = "org.example/catalog";
+    const AUTHORITY: &'static str = "listings";
+    fn path(&self) -> &str {
+        &self.label
+    }
+}
 fn routes<D: DomainServer>() -> Routes<D>
 where
     D::Contract: McpServerContract<Provider = Independent>,
 {
-    use veoveo_hub_sdk::publication::{Okf, Scenarios};
     Routes::builder(RoutePolicy::Authenticated)
-        .ontology_provider(Okf::from_directory("warehouse/definitions"))
-        .ontology_provider(Okf::from_directory("robotics/concepts"))
-        .rhai_scenarios(Scenarios::from_directory("experiments"))
-        .rhai_scenarios(Scenarios::from_directory("lab/benchmarks"))
+        .publication(Example {
+            label: "first".into(),
+        })
+        .publication(Example {
+            label: "other/second".into(),
+        })
         .tool::<Produce, _, _>(
             "Create a product",
             RoutePolicy::Authenticated,
@@ -566,17 +578,10 @@ async fn authored_sources_are_ordinary_registered_mcp_resources() {
             .build(),
     );
     let setup = McpServerSetup::<valid::Contract>::new().unwrap();
-    let extensions = setup
-        .server_config()
-        .capabilities
-        .extensions
-        .as_ref()
-        .unwrap();
-    assert_eq!(
-        extensions["ai.veoveo/ontology"]["roles"],
-        json!(["definitions"])
-    );
-    assert!(extensions.contains_key("ai.veoveo/rhai"));
+    let extensions = setup.server_config().capabilities.extensions.as_ref();
+    for key in ["ai.veoveo/rhai", "ai.veoveo/ontology"] {
+        assert!(!extensions.is_some_and(|e| e.contains_key(key)));
+    }
     let listing = hub.rpc("resources/list", json!({})).await;
     let mut roots = Vec::new();
     for item in listing["result"]["resources"].as_array().unwrap() {
@@ -589,22 +594,9 @@ async fn authored_sources_are_ordinary_registered_mcp_resources() {
         assert_eq!(&contents["uri"], uri, "{response}");
         let body: serde_json::Value =
             serde_json::from_str(contents["text"].as_str().unwrap()).unwrap();
-        let extension = if body["profile"] == "okf" {
-            "ai.veoveo/ontology"
-        } else {
-            "ai.veoveo/rhai"
-        };
-        assert_eq!(item["_meta"][extension], body);
-        roots.push(body["root"].as_str().unwrap().to_owned());
+        assert_eq!(item["_meta"]["org.example/catalog"], body);
+        roots.push(body["label"].as_str().unwrap().to_owned());
     }
     roots.sort();
-    assert_eq!(
-        roots,
-        [
-            "experiments",
-            "lab/benchmarks",
-            "robotics/concepts",
-            "warehouse/definitions"
-        ]
-    );
+    assert_eq!(roots, ["first", "other/second"]);
 }

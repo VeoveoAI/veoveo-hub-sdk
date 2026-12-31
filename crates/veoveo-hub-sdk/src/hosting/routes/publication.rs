@@ -1,5 +1,5 @@
 use super::*;
-use crate::publication::{Directory, Okf, Profile, Scenarios};
+use crate::publication::{Publication, SOURCE};
 use veoveo_types::ResourceUri;
 
 #[derive(PartialEq, Eq)]
@@ -16,34 +16,57 @@ impl ResourceAddress for Address {
 }
 
 impl<D: DomainServer> RoutesBuilder<D> {
-    /// Publish one authored definition source alongside native ontology descriptions.
-    pub fn ontology_provider(self, provider: Okf) -> Self {
-        self.directory(Profile::Okf, provider.0)
-    }
-    /// Publish a set of simulation entry points. Execution is a separate operation.
-    pub fn rhai_scenarios(self, provider: Scenarios) -> Self {
-        self.directory(Profile::Scenarios, provider.0)
-    }
-    fn directory(mut self, profile: Profile, root: String) -> Self {
-        let directory = Directory::new(profile, root);
-        let uri = ResourceUri::new(format!(
-            "{}://{}/{}",
-            D::Contract::scheme().as_str(),
-            profile.name(),
-            directory.root
-        ))
-        .expect("provider address");
+    /// Add a typed, authenticated fixed resource requesting Hub provenance.
+    pub fn publication<P: Publication>(mut self, declaration: P) -> Self {
+        use veoveo_types::{ResourceUriBuilder, UriAuthority, UriSegment};
+        let key = P::EXTENSION;
+        assert!(
+            key.split_once('/')
+                .is_some_and(|(prefix, name)| prefix.contains('.') && !name.is_empty())
+                && !matches!(
+                    key,
+                    SOURCE
+                        | crate::hub::HUB_META_KEY
+                        | crate::rhai::EXTENSION_ID
+                        | crate::knowledge::EXTENSION_ID
+                )
+                && P::DEFINITIONS == (key == crate::ontology::EXTENSION_ID),
+            "invalid or reserved publication key"
+        );
+        let value = serde_json::to_value(&declaration).expect("publication payload");
+        let checked =
+            serde_json::from_value::<P>(value.clone()).expect("invalid publication declaration");
+        assert_eq!(
+            checked.path(),
+            declaration.path(),
+            "publication must round trip"
+        );
+        let mut address = ResourceUriBuilder::from_components(
+            &D::Contract::scheme(),
+            UriAuthority::new(P::AUTHORITY).expect("publication authority"),
+        )
+        .expect("provider scheme");
+        if !checked.path().is_empty() {
+            for part in checked.path().split('/') {
+                address = address.segment(UriSegment::new(part).expect("publication path"));
+            }
+        }
+        let uri = address.build().expect("publication address");
+        let body = serde_json::to_string(&value).expect("publication JSON");
         let fixed = McpResource::new(Address(uri.clone()), |address| {
             let mut descriptor =
-                Resource::new(address, format!("{} · {}", profile.name(), directory.root))
+                Resource::new(address, format!("{} · {}", P::AUTHORITY, checked.path()))
                     .with_mime_type("application/json");
-            descriptor.meta = Some(directory.metadata(profile));
+            let mut meta = rmcp::model::MetaObject::new();
+            meta.insert(key.into(), value);
+            meta.insert(SOURCE.into(), serde_json::Value::Bool(true));
+            descriptor.meta = Some(meta);
             descriptor
         })
-        .expect("directory descriptor");
+        .expect("publication descriptor");
+        self.definitions |= P::DEFINITIONS;
         let policy = RoutePolicy::Authenticated;
         let access = policy.clone();
-        let body = serde_json::to_string(&directory).expect("directory JSON");
         let invoke: ReadHandler<D> = Arc::new(move |_, requested, context| {
             if requested != uri {
                 return None;

@@ -2,6 +2,8 @@
 
 These rules apply to veoveo-hub-sdk.
 
+- Apply the [platform feature review](https://github.com/VeoveoAI/veoveo-docs/blob/main/AGENTS.md#feature-review)
+  and check [contract ownership](crates/veoveo-hub-sdk/DESIGN.md#domain-contract-ownership) before design changes.
 - The design is in [crates/veoveo-hub-sdk/DESIGN.md](crates/veoveo-hub-sdk/DESIGN.md), the
   [registration protocol](crates/veoveo-hub-sdk/src/registration/DESIGN.md), the other
   crates' and modules' `DESIGN.md` and [docs/CONVENTIONS.md](docs/CONVENTIONS.md). Change
@@ -17,6 +19,10 @@ These rules apply to veoveo-hub-sdk.
   JSON wherever the shape is known.
 - The SDK names no specific server or domain. Server-owned scopes, resources, Tasks,
   audit classes and tests belong in the server's repository.
+  Check enum variants, route helpers, metadata, capability inference and
+  fixtures for the same boundary. Exercise a new domain publication outside
+  the SDK with shared dependencies pinned. A file declaration alone cannot
+  advertise a script host.
 - The `contract` feature carries declarations and wire types only.
   `tests/contract_boundary.rs` fails when it pulls in rmcp, tokio, axum, reqwest or sqlx;
   gate the dependencies themselves, not only the modules.

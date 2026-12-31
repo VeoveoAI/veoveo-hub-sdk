@@ -18,12 +18,20 @@ pub enum ComputerCommand {
 }
 
 pub async fn computer(hub: &HubArgs, command: ComputerCommand) -> Result<()> {
-    let client = hub.access()?.client().await?;
+    let access = hub.access()?;
+    let client = access.client().await?;
     let arguments = match command {
         ComputerCommand::Status => json!({}),
         ComputerCommand::Restart => json!({"restart": true}),
     };
-    let result = tool(&client, "console__computer", arguments).await?;
+    let result = tool(&client, "console__computer", arguments)
+        .await
+        .with_context(|| {
+            format!(
+                "No Computer status returned through profile `{}`. The tool requires the installation's Computer profile. Check your Computer at {}/computer/status before retrying.",
+                access.profile, access.hub.origin().ascii_serialization()
+            )
+        })?;
     if hub.json {
         return print_json(&result);
     }

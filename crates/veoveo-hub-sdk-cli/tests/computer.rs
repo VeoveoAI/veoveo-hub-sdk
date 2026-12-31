@@ -505,3 +505,61 @@ async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint()
     let instance: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(instance["repository"], repo["events"][0]["data"]["id"]);
 }
+
+#[tokio::test]
+async fn computer_refusal_keeps_the_selected_profile_and_shows_the_owner_route() {
+    #[derive(Clone)]
+    struct Refusal(Arc<Mutex<Vec<Value>>>);
+
+    impl ServerHandler for Refusal {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            assert_eq!(request.name.as_ref(), "console__computer");
+            self.0
+                .lock()
+                .unwrap()
+                .push(json!(request.arguments.unwrap_or_default()));
+            Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text("private provider diagnostic"),
+            ])))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let service = StreamableHttpService::new(
+        move || Ok(Refusal(record.clone())),
+        veoveo_hub_sdk::stateless_session_manager(),
+        veoveo_hub_sdk::canonical_streamable_http_server_config(),
+    );
+    let app = Router::new().nest_service("/mcp/selected", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    for action in ["status", "restart"] {
+        let output = in_a_computer(&origin, &["--json", "computer", action])
+            .env("VEOVEO_CLI_PROFILE", "selected")
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        let response = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("selected") && message.contains(&format!("{origin}/computer/status"))
+        );
+        assert!(!response.to_string().contains("private provider diagnostic"));
+        assert_eq!(response["error"]["retryable"], false);
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![json!({}), json!({"restart":true})]
+    );
+}

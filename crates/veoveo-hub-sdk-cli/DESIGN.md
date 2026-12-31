@@ -194,7 +194,7 @@ and Console. The binary installs the Hub and Lore TLS profiles before using thos
 | `lore push`, `lore sync` | Publishes or synchronizes an ordinary working tree through its native Lore remote. |
 | `lore activity`, `lore access` | Reads pushes with Repo's `activity` tool and repository grants with Console's `repository_access` tool. |
 | `factory list`, `status`, `logs`, `watch`, `select` | Dispatches to the matching existing Console tool through the caller’s MCP profile and permissions. |
-| `computer status`, `computer restart` | Calls Console's `computer` tool. A restart requires the explicit restart command. |
+| `computer status`, `computer restart` | Calls Console's `computer` tool on the selected profile. Hub admits bearer requests through its configured Computer profile. A refused tool result identifies the selected profile and points to the signed-in owner's status page. The CLI keeps provider details private and never retries with a different profile. A restart requires the explicit restart command. |
 
 Factory status and logs can infer repository and branch from a native checkout, and
 watch can infer its repository. Explicit identifiers take precedence. `factory select

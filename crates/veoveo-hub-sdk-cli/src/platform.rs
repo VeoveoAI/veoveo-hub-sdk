@@ -178,6 +178,41 @@ pub async fn capabilities(hub: &HubArgs, filter: Option<String>, schema: bool) -
     Ok(())
 }
 
+fn revision_id(value: &str) -> Result<String, String> {
+    if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err("expected a full 64-digit Lore revision".into())
+    }
+}
+
+#[derive(clap::Args, Clone, Default)]
+pub struct RunnerExpectation {
+    /// Wait for this exact runner of the program branch.
+    #[arg(long, requires="linked_revision", value_parser=|value: &str| veoveo_hub_sdk::hub::LinkName::parse(value))]
+    link: Option<veoveo_hub_sdk::hub::LinkName>,
+    /// Full content revision that must serve together with the program.
+    #[arg(long, requires="link", value_parser=revision_id)]
+    linked_revision: Option<String>,
+}
+
+impl RunnerExpectation {
+    pub fn selected(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn matches(&self, status: &Value) -> bool {
+        match (&self.link, &self.linked_revision) {
+            (None, None) => status["runner"].is_null(),
+            (Some(link), Some(revision)) => {
+                status["runner"]["link"] == link.as_str()
+                    && status["runner"]["servingLinkedRevision"] == revision.as_str()
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum FactoryCommand {
     /// List the Factory instances your grants reach.
@@ -196,6 +231,19 @@ pub enum FactoryCommand {
         /// Seconds to wait for the revision to serve or fail.
         #[arg(long, value_parser = clap::value_parser!(u32).range(..=60))]
         wait: Option<u32>,
+    },
+    /// Observe a previously pushed program revision without publishing anything.
+    Wait {
+        repository: String,
+        branch: String,
+        /// Full program revision acknowledged by Lore.
+        #[arg(long, value_parser=revision_id)]
+        revision: String,
+        #[command(flatten)]
+        runner: RunnerExpectation,
+        /// Seconds to wait for the selected deployment.
+        #[arg(long, default_value_t=120, value_parser=clap::value_parser!(u64).range(1..=900))]
+        seconds: u64,
     },
     /// Read a branch instance's recent output.
     Logs {
@@ -333,6 +381,23 @@ pub async fn factory(hub: &HubArgs, command: FactoryCommand) -> Result<()> {
             "console__factory",
             json!({"scope": if tenant { "tenant" } else { "own" }}),
         ),
+        FactoryCommand::Wait {
+            repository,
+            branch,
+            revision,
+            runner,
+            seconds,
+        } => {
+            let receipt = lore_client::PushReceipt {
+                repository: repository_id(hub, repository).await?,
+                branch,
+                revision,
+            };
+            let client = hub.access()?.client().await?;
+            let timeout = automation::Budget::current().remaining(Duration::from_secs(seconds));
+            let status = wait_for_revision(&client, &receipt, &runner, timeout).await?;
+            return print_json(&status);
+        }
         FactoryCommand::Status {
             repository,
             branch,
@@ -507,13 +572,14 @@ pub async fn activity(
 pub async fn wait_for_revision(
     client: &HubClient,
     push: &lore_client::PushReceipt,
+    runner: &RunnerExpectation,
     timeout: Duration,
 ) -> Result<Value> {
     tokio::time::timeout(timeout, async {
         let mut delay = Duration::from_secs(2);
         loop {
             let factory = tool(client, "console__factory", json!({"scope": "own"})).await?;
-            if let Some(status) = serving_revision(&factory, push)? {
+            if let Some(status) = serving_revision(&factory, push, runner)? {
                 return Ok(status);
             }
             tokio::time::sleep(delay).await;
@@ -524,7 +590,11 @@ pub async fn wait_for_revision(
     .context("timed out waiting for the exact Factory revision to serve")?
 }
 
-fn serving_revision(factory: &Value, push: &lore_client::PushReceipt) -> Result<Option<Value>> {
+fn serving_revision(
+    factory: &Value,
+    push: &lore_client::PushReceipt,
+    runner: &RunnerExpectation,
+) -> Result<Option<Value>> {
     let repositories = factory["repositories"]
         .as_array()
         .context("Console did not return a Factory inventory")?;
@@ -539,16 +609,31 @@ fn serving_revision(factory: &Value, push: &lore_client::PushReceipt) -> Result<
         .into_iter()
         .flatten()
         .find(|branch| branch["name"] == push.branch);
-    let instance = repository["instances"]
+    let mut instances = repository["instances"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|instance| instance["branch"] == push.branch && instance["link"].is_null());
+        .filter(|instance| {
+            instance["branch"] == push.branch
+                && match &runner.link {
+                    Some(link) => instance["link"] == link.as_str(),
+                    None => instance["link"].is_null(),
+                }
+        });
+    let instance = instances.next();
+    anyhow::ensure!(
+        instances.next().is_none(),
+        "Factory returned duplicate instances for the selection"
+    );
     if let Some(status) = instance.map(|instance| &instance["detail"]["status"]) {
-        if status["servingRevision"] == push.revision {
+        if status["servingRevision"] == push.revision && runner.matches(status) {
             return Ok(Some(status.clone()));
         }
         if status["appliedRevision"] == push.revision
+            && runner
+                .linked_revision
+                .as_deref()
+                .is_none_or(|revision| status["runner"]["linkedRevision"] == revision)
             && !status["failed"].is_null()
             && branch.is_some_and(|branch| branch["latest"] == push.revision)
         {
@@ -665,6 +750,7 @@ mod tests {
 
     #[test]
     fn deployment_wait_only_accepts_the_exact_serving_revision() {
+        let standalone = RunnerExpectation::default();
         let push = lore_client::PushReceipt {
             repository: "repo".into(),
             branch: "main".into(),
@@ -682,28 +768,71 @@ mod tests {
         };
         let failed = json!({"stage": "build", "message": "failed fixture"});
         let stale = factory("new", "pending", "old", "old", failed.clone());
-        assert!(serving_revision(&stale, &push).unwrap().is_none());
+        assert!(
+            serving_revision(&stale, &push, &standalone)
+                .unwrap()
+                .is_none()
+        );
         let newer = factory("newer", "served", "newer", "newer", Value::Null);
-        assert!(serving_revision(&newer, &push).unwrap().is_none());
+        assert!(
+            serving_revision(&newer, &push, &standalone)
+                .unwrap()
+                .is_none()
+        );
         let forbidden = factory("new", "no_run", "old", "old", Value::Null);
         assert!(
-            serving_revision(&forbidden, &push)
+            serving_revision(&forbidden, &push, &standalone)
                 .unwrap_err()
                 .to_string()
                 .contains("no_run")
         );
         let failed = factory("new", "pending", "new", "old", failed);
         assert!(
-            serving_revision(&failed, &push)
+            serving_revision(&failed, &push, &standalone)
                 .unwrap_err()
                 .to_string()
                 .contains("failed fixture")
         );
         let exact = factory("new", "served", "new", "new", Value::Null);
         assert_eq!(
-            serving_revision(&exact, &push).unwrap().unwrap()["servingRevision"],
+            serving_revision(&exact, &push, &standalone)
+                .unwrap()
+                .unwrap()["servingRevision"],
             "new"
         );
+    }
+
+    #[test]
+    fn runner_wait_requires_one_coherent_serving_pair() {
+        let receipt = lore_client::PushReceipt {
+            repository: "p".into(),
+            branch: "review".into(),
+            revision: "program".into(),
+        };
+        let runner = RunnerExpectation {
+            link: Some(veoveo_hub_sdk::hub::LinkName::parse("second").unwrap()),
+            linked_revision: Some("content".into()),
+        };
+        let instance = |link: &str, served: &str| {
+            json!({"branch":"review","link":link,"detail":{"status":{
+                "servingRevision":"program","runner":{"link":link,"linkedRevision":"content","servingLinkedRevision":served}
+            }}})
+        };
+        let mut inventory = json!({"repositories":[{"id":"p","instances":[instance("first","content"), instance("second","old")]}]});
+        let check = |v: &Value| serving_revision(v, &receipt, &runner);
+        assert!(check(&inventory).unwrap().is_none());
+        inventory["repositories"][0]["instances"][1] = instance("second", "content");
+        assert!(check(&inventory).unwrap().is_some());
+        assert!(
+            serving_revision(&inventory, &receipt, &RunnerExpectation::default())
+                .unwrap()
+                .is_none()
+        );
+        inventory["repositories"][0]["instances"][1]["detail"]["status"]["servingRevision"] =
+            Value::Null;
+        assert!(check(&inventory).unwrap().is_none());
+        inventory["repositories"][0]["instances"][0] = instance("second", "content");
+        assert!(check(&inventory).is_err());
     }
 
     #[test]

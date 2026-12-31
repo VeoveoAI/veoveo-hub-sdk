@@ -13,6 +13,12 @@ caller. A person signs in with `login` through their browser, and the other comm
 act as that person with the stored grant, which the CLI renews by itself. The use-case
 tests drive the same modules against a running installation.
 
+For each command, the [owning contract](../veoveo-hub-sdk/DESIGN.md#domain-contract-ownership)
+determines what counts as success. A native push receipt identifies a
+revision. Only the selected Factory instance's serving state establishes
+that deployment succeeded. If that check fails, retain the receipt and
+report the missing evidence. A local checkout cannot supply it.
+
 ## Standards And Protocols
 
 | Standard or protocol | Supported profile |
@@ -199,6 +205,16 @@ exact repository, branch and revision the native push reported. A newer applied
 revision cannot satisfy that wait. The wait uses bounded backoff, includes the push
 receipt in JSON, and reports matching failures or a timeout. No command implicitly
 changes a repository's watch or route selection.
+
+After an interrupted wait, `factory wait <repository> <branch> --revision <program>`
+observes the acknowledged revision without publishing again. Both commands accept
+`--link <name> --linked-revision <content>` as a pair. Match the exact branch,
+link and program in Console's Factory inventory. Require that runner's
+`servingLinkedRevision` alongside its `servingRevision`. A matching applied
+revision, another runner or a superseding push cannot end the wait successfully.
+A standalone wait cannot select a link. Treat missing evidence as unresolved
+and reject duplicate matches. Exercise these cases with conflicting records
+and a successful control. An interrupted wait preserves the original receipt.
 
 `VEOVEO_LORE_REMOTE` names the runtime's approved native server in a Computer.
 Standalone clients discover the selected Hub's server. `--lore-remote` can confirm

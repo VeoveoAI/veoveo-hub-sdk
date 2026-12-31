@@ -226,6 +226,8 @@ enum LoreCommand {
         /// Wait for this exact pushed revision to serve in Factory (default 120 seconds).
         #[arg(long, num_args = 0..=1, default_missing_value = "120", value_parser = clap::value_parser!(u64).range(1..=900))]
         wait: Option<u64>,
+        #[command(flatten)]
+        runner: platform::RunnerExpectation,
     },
     /// Synchronize with the configured native remote.
     Sync {
@@ -424,8 +426,16 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     let wait = match &args.command {
         LoreCommand::Push {
             wait: Some(seconds),
+            runner,
             ..
-        } => Some((Duration::from_secs(*seconds), hub.access()?.client().await?)),
+        } => Some((
+            Duration::from_secs(*seconds),
+            hub.access()?.client().await?,
+            runner.clone(),
+        )),
+        LoreCommand::Push { runner, .. } if runner.selected() => {
+            bail!("--link and --linked-revision require --wait")
+        }
         _ => None,
     };
     let (output, status) = tokio::task::spawn_blocking(move || {
@@ -440,13 +450,13 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     })
     .await
     .context("the native Lore command did not finish")??;
-    if let Some((timeout, client)) = wait {
+    if let Some((timeout, client, runner)) = wait {
         if status != 0 {
             return output.finish(status, json, true);
         }
         let receipt = output.receipt().context("Lore did not acknowledge a final push revision; inspect repository activity before retrying")?;
         let timeout = automation::Budget::current().remaining(timeout);
-        let factory = platform::wait_for_revision(&client, &receipt, timeout).await;
+        let factory = platform::wait_for_revision(&client, &receipt, &runner, timeout).await;
         return output.finish_wait(&receipt, factory, json);
     }
     output.finish(status, json, push)
@@ -1948,7 +1958,7 @@ impl Output {
                         .as_str()
                         .unwrap_or("Factory wait failed")
                 );
-                json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": message, "retryable": false, "nextAction": "The push succeeded. Inspect Factory status for the acknowledged branch and revision; do not push again merely to resume waiting.", "outcome": "push_completed"}})
+                json!({"status": 1, "events": state.events, "push": push, "error": {"code": "factory_wait_failed", "message": message, "retryable": false, "nextAction": "The push succeeded. Resume with veoveo factory wait <repository> <branch> --revision <revision> and the same link options.", "outcome": "push_completed"}})
             }
         }
     }

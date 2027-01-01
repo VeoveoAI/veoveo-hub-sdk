@@ -29,6 +29,7 @@ const OWN_TASK: &str = "own-task";
 struct OneTask {
     cancellations: Arc<AtomicUsize>,
     slow_calls: Arc<AtomicUsize>,
+    failing_submissions: Arc<AtomicUsize>,
     terminal_result: Arc<AtomicUsize>,
 }
 
@@ -38,6 +39,18 @@ impl OneTask {
         let terminal = self.terminal_result.load(Ordering::SeqCst);
         let (status, payload) = if cancelled {
             (TaskStatus::Cancelled, TaskPayload::Cancelled)
+        } else if self.failing_submissions.load(Ordering::SeqCst) > 0 {
+            let error = ErrorData::internal_error("fixture rejected the work", None);
+            (
+                TaskStatus::Failed,
+                TaskPayload::Failed {
+                    error: serde_json::to_value(error)
+                        .unwrap()
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+            )
         } else if terminal > 0 {
             let mut result = CallToolResult::success(vec![ContentBlock::text("fixture completed")]);
             result.is_error = Some(terminal == 2);
@@ -80,6 +93,14 @@ impl ServerHandler for OneTask {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == "probe__eventual_failure" {
+            // The first response acknowledges a working Task. Every subsequent
+            // listen or status read observes its failed terminal receipt.
+            let mut accepted = self.status().task;
+            accepted.status = TaskStatus::Working;
+            self.failing_submissions.fetch_add(1, Ordering::SeqCst);
+            return Ok(CreateTaskResult::new(accepted).into());
+        }
         if request.name == "probe__slow" {
             self.slow_calls.fetch_add(1, Ordering::SeqCst);
             return Ok(CreateTaskResult::new(self.status().task).into());
@@ -267,4 +288,50 @@ async fn task_ids_are_retained_in_successful_and_error_tool_results() {
             assert_eq!(result["error"]["code"], "tool_error");
         }
     }
+}
+
+#[tokio::test]
+async fn a_failed_task_keeps_the_submission_id_without_replaying_the_write() {
+    veoveo_hub_sdk::tls::install().unwrap();
+    let server = OneTask::default();
+    let origin = hub(server.clone()).await;
+    let (ok, receipt) = cli(
+        &origin,
+        &[
+            "--json",
+            "--timeout",
+            "6",
+            "call",
+            "probe__eventual_failure",
+        ],
+    )
+    .await;
+    assert!(!ok, "{receipt}");
+    assert_eq!(receipt["taskIds"], json!([OWN_TASK]), "{receipt}");
+    assert_eq!(receipt["error"]["retryable"], false);
+    assert_eq!(receipt["error"]["code"], "command_failed");
+    assert!(
+        receipt["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("tasks get")
+    );
+    for _ in 0..2 {
+        let (read, state) = cli(
+            &origin,
+            &[
+                "--json",
+                "tasks",
+                "get",
+                receipt["taskIds"][0].as_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(read, "{state}");
+        assert_eq!(state["status"], "failed", "{state}");
+        assert_eq!(state["error"]["message"], "fixture rejected the work");
+        assert!(state.get("result").is_none());
+    }
+    assert_eq!(server.failing_submissions.load(Ordering::SeqCst), 1);
+    assert_eq!(server.cancellations.load(Ordering::SeqCst), 0);
 }

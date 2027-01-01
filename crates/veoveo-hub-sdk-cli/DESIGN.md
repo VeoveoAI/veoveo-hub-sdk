@@ -19,6 +19,13 @@ revision. Only the selected Factory instance's serving state establishes
 that deployment succeeded. If that check fails, retain the receipt and
 report the missing evidence. A local checkout cannot supply it.
 
+A Task handle proves submission. The Task owner determines completion.
+A terminal failure makes `call` fail even after a successful submission.
+Keep the acknowledged ID for reconciliation with `tasks get`. A successful
+status read reports the owner's state, including failure. Check that repeated
+status reads neither resubmit the request nor cancel it. If the owner cannot
+be reached, preserve the ID and report the outcome as unknown.
+
 ## Standards And Protocols
 
 | Standard or protocol | Supported profile |

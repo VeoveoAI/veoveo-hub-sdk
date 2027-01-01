@@ -308,8 +308,36 @@ pub async fn repositories(hub: &HubArgs) -> Result<Repositories> {
     let access = hub.access()?;
     let client = access.client().await?;
     if hub.bearer_env.is_some() {
-        return serde_json::from_value(tool(&client, "repo__list_files", json!({})).await?)
-            .context("read the Repo service's repository listing");
+        use veoveo_hub_sdk::client::catalog::{MAX_ITEMS, MAX_PAGES};
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DirectoryPage {
+            #[serde(default)]
+            repositories: Vec<Repository>,
+            next_cursor: Option<String>,
+        }
+        let mut repositories = Vec::new();
+        let mut asked = json!({});
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let page: DirectoryPage =
+                serde_json::from_value(tool(&client, "repo__list_files", asked).await?)
+                    .context("read the Repo service's repository listing")?;
+            if page.repositories.len() > MAX_ITEMS - repositories.len() {
+                bail!("Repo exceeded the {MAX_ITEMS} repository limit.");
+            }
+            repositories.extend(page.repositories);
+            let Some(cursor) = page.next_cursor else {
+                return Ok(Repositories { repositories });
+            };
+            if !seen.insert(cursor.clone()) {
+                bail!("Repo repeated a repository listing cursor. Restart the listing.");
+            }
+            if seen.len() >= MAX_PAGES {
+                bail!("Repo exceeded the {MAX_PAGES} page limit.");
+            }
+            asked = json!({"cursor":cursor});
+        }
     }
 
     let mut url = access.hub.clone();
@@ -571,7 +599,10 @@ pub async fn activity(
             push["message"].as_str().unwrap_or("")
         );
     }
-    if let Some(next) = result["next"].as_str() {
+    if result["incomplete"] == true {
+        eprintln!("Some activity was unavailable. Refresh to read the full listing.");
+    }
+    if let Some(next) = result["nextCursor"].as_str() {
         println!("Next cursor {next}");
     }
     Ok(())

@@ -242,11 +242,14 @@ impl ServerHandler for RepositoryAndFactory {
     ) -> Result<CallToolResponse, ErrorData> {
         let arguments = request.arguments.unwrap_or_default();
         let result = match request.name.as_ref() {
-            "repo__list_files" if arguments.is_empty() => json!({
-                "repositories": [
-                    {"id": "0123456789abcdef0123456789abcdef", "name": "Fixture models"}
-                ]
-            }),
+            "repo__list_files" if arguments.is_empty() => json!({"nextCursor":"another-page"}),
+            "repo__list_files" if arguments.get("cursor") == Some(&json!("another-page")) => {
+                json!({
+                    "repositories": [
+                        {"id": "0123456789abcdef0123456789abcdef", "name": "Fixture models"}
+                    ]
+                })
+            }
             "console__factory" if arguments.get("scope") == Some(&json!("own")) => {
                 self.factory.clone()
             }
@@ -257,7 +260,7 @@ impl ServerHandler for RepositoryAndFactory {
                 json!({"computer": "fixture", "sandbox": "restarting"})
             }
             "repo__activity" if arguments.get("limit") == Some(&json!(3)) => {
-                json!({"pushes": [], "next": "fixture-cursor"})
+                json!({"pushes": [], "nextCursor": "fixture-cursor"})
             }
             "console__repository_access"
                 if arguments.get("repository")
@@ -400,7 +403,7 @@ async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint()
         (&["computer", "restart"][..], "sandbox", json!("restarting")),
         (
             &["lore", "activity", "--limit", "3"][..],
-            "next",
+            "nextCursor",
             json!("fixture-cursor"),
         ),
         (

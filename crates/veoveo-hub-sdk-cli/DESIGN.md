@@ -360,6 +360,13 @@ Keychain interaction state. If Lore cannot read a saved credential, noninteracti
 interactive invocation. Explicit interactive mode allows a user to answer Keychain
 prompts. Lore owns all credential reads and writes.
 
+The Computer follows Repo's opaque `nextCursor` through all repository pages,
+including empty intermediate pages, before resolving names. An unreadable
+page, repeated token or result beyond the SDK catalog page or item budget
+fails resolution. Report incomplete activity to the reader. A duplicate on a later page still
+requires an ID. Activity displays each provider continuation verbatim.
+Check later-page selection, duplicate names, cursor loops and the last page.
+
 ## In A Computer
 
 Every Computer mounts the CLI and runs it as its owner, exactly as OpenCode reaches the

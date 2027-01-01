@@ -238,6 +238,13 @@ pub fn error_value(error: &anyhow::Error, read_only: bool) -> Value {
                 false,
             ),
         }
+    } else if error.is::<crate::platform::UnconfirmedSelection>() {
+        (
+            "command_failed",
+            crate::platform::UnconfirmedSelection::MESSAGE.into(),
+            crate::platform::UnconfirmedSelection::ACTION,
+            false,
+        )
     } else if error.is::<crate::platform::MissingFactoryInventory>() {
         (
             "command_failed",
@@ -263,6 +270,7 @@ pub fn error_value(error: &anyhow::Error, read_only: bool) -> Value {
     let mut value = json!({"code": code, "message": message, "nextAction": next_action, "retryable": retryable});
     if !read_only
         && (code == "timeout"
+            || error.is::<crate::platform::UnconfirmedSelection>()
             || matches!(
                 error.downcast_ref::<CallError>(),
                 Some(CallError::Transport(_))

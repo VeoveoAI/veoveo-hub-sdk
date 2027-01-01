@@ -619,6 +619,22 @@ impl std::fmt::Display for MissingFactoryInventory {
 
 impl std::error::Error for MissingFactoryInventory {}
 
+#[derive(Debug)]
+pub(crate) struct UnconfirmedSelection;
+
+impl UnconfirmedSelection {
+    pub(crate) const MESSAGE: &str = "Console did not confirm the requested selection.";
+    pub(crate) const ACTION: &str = "Check routes with `veoveo --json factory list` in the same profile before making another change.";
+}
+
+impl std::fmt::Display for UnconfirmedSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", Self::MESSAGE, Self::ACTION)
+    }
+}
+
+impl std::error::Error for UnconfirmedSelection {}
+
 pub async fn wait_for_revision(
     client: &HubClient,
     push: &lore_client::PushReceipt,
@@ -793,15 +809,29 @@ async fn tool(client: &HubClient, name: &str, arguments: Value) -> Result<Value>
         _ => bail!("MCP tool arguments must be a JSON object"),
     };
     // Optional Console fields use absence, except selection's explicit null.
-    if name != "console__select" {
+    let selection = if name == "console__select" {
+        Some(Value::Object(arguments.clone()))
+    } else {
         arguments.retain(|_, value| !value.is_null());
-    }
+        None
+    };
     let result = client
         .call_tool(HubToolName::parse(name)?, arguments)
         .on_task(automation::record_task)
         .timeout(Duration::from_secs(90))
         .await?;
+    if let Some(expected) = selection {
+        return selection_result(&expected, result);
+    }
     structured_result(name, result)
+}
+
+fn selection_result(expected: &Value, result: rmcp::model::CallToolResult) -> Result<Value> {
+    // Console echoes both request fields, including an explicit null on clear.
+    result
+        .structured_content
+        .filter(|v| result.is_error != Some(true) && v == expected)
+        .context(UnconfirmedSelection)
 }
 
 fn structured_result(name: &str, result: rmcp::model::CallToolResult) -> Result<Value> {
@@ -819,6 +849,38 @@ fn structured_result(name: &str, result: rmcp::model::CallToolResult) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_requires_an_exact_successful_receipt_even_when_clearing() {
+        for branch in [json!("review"), Value::Null] {
+            let request = json!({"server":"example", "branch":branch});
+            let read = |reply| selection_result(&request, serde_json::from_value(reply).unwrap());
+            assert_eq!(
+                read(json!({"content":[], "structuredContent":request})).unwrap(),
+                request
+            );
+            for reply in [
+                json!({"isError":true, "content":[{"type":"text","text":"private detail"}],
+                    "structuredContent":request}),
+                json!({"content":[]}),
+                json!({"content":[], "structuredContent":{"server":"example"}}),
+                json!({"content":[], "structuredContent":{"server":"other", "branch":branch}}),
+                json!({"content":[], "structuredContent":{"server":"example", "branch":"other"}}),
+            ] {
+                let err = read(reply).unwrap_err();
+                let report = automation::error_value(&err, false);
+                assert_eq!(report["outcome"], "unknown");
+                assert_eq!(report["retryable"], false);
+                assert!(
+                    report["nextAction"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--json factory list")
+                );
+                assert!(!report.to_string().contains("private detail"));
+            }
+        }
+    }
 
     #[test]
     fn unavailable_inventory_cannot_confirm_or_fail_a_deployment() {

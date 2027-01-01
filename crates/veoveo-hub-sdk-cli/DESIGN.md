@@ -228,6 +228,16 @@ revision cannot satisfy that wait. The wait uses bounded backoff, includes the p
 receipt in JSON, and reports matching failures or a timeout. No command implicitly
 changes a repository's watch or route selection.
 
+`factory select` sends the caller's choice once through Console. Confirm it
+only when the successful receipt names the requested server and branch.
+Clearing a selection requires an explicit null branch in the receipt.
+A missing, mismatched or error result leaves the outcome unknown. Direct
+the caller to inspect `routes` with `veoveo --json factory list` in the
+same profile before another change. Never replay the write, display
+provider error text or infer a selection from a running instance. Exercise
+both choices, omitted fields, another server or branch and a failed reply
+containing a matching receipt.
+
 After an interrupted wait, `factory wait <repository> <branch> --revision <program>`
 observes the acknowledged revision without publishing again. Both commands accept
 `--link <name> --linked-revision <content>` as a pair. Match the exact branch,

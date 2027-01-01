@@ -527,6 +527,11 @@ mode = "local"
         scratch.json(&command)
     };
     lore(&["init", "source", "--remote", &remote]);
+    for folder in ["left", "right"] {
+        let path = scratch.0.join("source").join(folder);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("marker"), folder).unwrap();
+    }
     fs::write(
         scratch.0.join("source/original.txt"),
         b"published fixture\n",
@@ -591,6 +596,67 @@ mode = "local"
     assert_eq!(
         fs::read(scratch.0.join("parent/mount/original.txt")).unwrap(),
         b"published fixture\n"
+    );
+
+    // Keep the source folders disjoint so only the native pin changes.
+    let split = format!("grpc://{address}/link-folders");
+    lore(&["init", "folders", "--remote", &split]);
+    let repository = pushed["push"]["repository"].as_str().unwrap();
+    let pin = pushed["push"]["revision"].as_str().unwrap();
+    let mount = |folder: &str, revision: &str| {
+        scratch.run(&[
+            "--json",
+            "lore",
+            "--identity",
+            "fixture-author",
+            "--repository-path",
+            "folders",
+            "link",
+            "add",
+            folder,
+            repository,
+            &format!("/{folder}"),
+            "--pin",
+            revision,
+        ])
+    };
+    assert!(mount("left", pin).status.success());
+    lore(&["--repository-path", "source", "branch", "create", "topic"]);
+    fs::write(scratch.0.join("source/right/marker"), "other").unwrap();
+    lore(&["--repository-path", "source", "stage", "right/marker"]);
+    lore(&[
+        "--repository-path",
+        "source",
+        "commit",
+        "-m",
+        "Other branch",
+    ]);
+    let topic = lore(&["--repository-path", "source", "push", "topic"]);
+    let other = topic["push"]["revision"].as_str().unwrap();
+    assert_ne!(pin, other);
+    let refused = mount("right", other);
+    assert_eq!(refused.status.code(), Some(1));
+    let document: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let error = &document["error"];
+    assert_eq!(error["code"], "command_failed");
+    assert_eq!(error["retryable"], false);
+    assert!(
+        error["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("same revision"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains(repository));
+    assert!(!scratch.0.join("folders/right").exists());
+    assert_eq!(
+        fs::read(scratch.0.join("folders/left/marker")).unwrap(),
+        b"left"
+    );
+    assert!(mount("right", pin).status.success());
+    assert_eq!(
+        fs::read(scratch.0.join("folders/right/marker")).unwrap(),
+        b"right"
     );
 
     let cloned = lore(&["clone", &remote, "checkout"]);

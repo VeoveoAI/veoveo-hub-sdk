@@ -208,9 +208,15 @@ Link creation uses the checkout's ordinary native connection. A missing pin, a
 different Hub or a refused target stops the command. A timeout leaves the
 outcome uncertain. Inspect native status before retrying. Use online status
 for a new link because its metadata may be absent from the offline store.
-Check that a permitted
-link reports its exact repository and revision, that an invalid pin or Hub
-mismatch leaves the tree untouched, and that staging creates no Factory selection.
+Lore requires mounts of one repository in a parent revision to use disjoint
+source paths and share one branch, revision and branching mode. A root mount
+already covers every source path. Help and the JSON recovery hint describe these
+constraints. The hint does not diagnose a particular conflict from the native
+status or expose native traces. Only Lore checks the pins. Verify that a
+second folder at a different pin fails without changing the first, then
+mount it at the original pin. Check that a permitted link reports its exact
+repository and revision, that an invalid pin or Hub mismatch leaves the tree
+untouched, and that staging creates no Factory selection.
 
 Factory status and logs can infer repository and branch from a native checkout, and
 watch can infer its repository. Explicit identifiers take precedence. `factory select

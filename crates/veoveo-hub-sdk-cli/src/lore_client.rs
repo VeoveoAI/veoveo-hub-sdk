@@ -293,9 +293,12 @@ struct SignInMode {
     verified_issuer: Option<String>,
 }
 
+const LINK_GUIDANCE: &str = "Check the target, mount path and native access. Mounts of one repository must use disjoint source paths and share the same revision, branch and branching mode. A root mount covers all folders.";
+
 #[derive(Subcommand)]
 enum LinkCommand {
     /// Stage a pinned link without creating a branch in the target repository.
+    #[command(after_help = LINK_GUIDANCE)]
     Add {
         /// Mount point in this working tree.
         path: PathBuf,
@@ -446,7 +449,11 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
         && !matches!(&args.command, LoreCommand::Login(login) if login.diagnostic);
     let headless = hub.profile.as_deref() == Some("computer");
     let selected_hub = hub.hub.clone();
-    let push = matches!(args.command, LoreCommand::Push { .. });
+    let completion = match &args.command {
+        LoreCommand::Push { .. } => Completion::Push,
+        LoreCommand::Link(LinkCommand::Add { .. }) => Completion::Link,
+        _ => Completion::Ordinary,
+    };
     let wait = match &args.command {
         LoreCommand::Push {
             wait: Some(seconds),
@@ -476,14 +483,14 @@ pub async fn run(hub: &HubArgs, mut args: LoreArgs) -> Result<()> {
     .context("the native Lore command did not finish")??;
     if let Some((timeout, client, runner)) = wait {
         if status != 0 {
-            return output.finish(status, json, true);
+            return output.finish(status, json, completion);
         }
         let receipt = output.receipt().context("Lore did not acknowledge a final push revision; inspect repository activity before retrying")?;
         let timeout = automation::Budget::current().remaining(timeout);
         let factory = platform::wait_for_revision(&client, &receipt, &runner, timeout).await;
         return output.finish_wait(&receipt, factory, json);
     }
-    output.finish(status, json, push)
+    output.finish(status, json, completion)
 }
 
 #[derive(Default)]
@@ -1691,6 +1698,12 @@ fn file_paths(cwd: &Path, paths: Vec<PathBuf>) -> Result<LoreArray<LoreString>> 
         .map(LoreArray::from_vec)
 }
 
+enum Completion {
+    Ordinary,
+    Push,
+    Link,
+}
+
 #[derive(Default)]
 struct Output {
     state: Arc<Mutex<OutputState>>,
@@ -1961,7 +1974,8 @@ impl Output {
             .and_then(PushObservation::receipt)
     }
 
-    fn finish(self, status: i32, json: bool, push: bool) -> Result<()> {
+    fn finish(self, status: i32, json: bool, completion: Completion) -> Result<()> {
+        let push = matches!(completion, Completion::Push);
         let receipt = self.receipt();
         if !json {
             if let Some(receipt) = &receipt {
@@ -1986,7 +2000,22 @@ impl Output {
             return print_json(&result);
         }
         result["status"] = json!(1);
-        result["error"] = json!({"code": "command_failed", "message": if status == 0 { "Lore did not acknowledge a final push revision".into() } else { format!("native Lore command failed (Lore status {status})") }, "retryable": false, "nextAction": "Inspect the working tree, repository activity and native sign-in before retrying."});
+        let next_action = match completion {
+            Completion::Link => LINK_GUIDANCE,
+            _ => {
+                "Inspect the working tree, repository activity and native sign-in before retrying."
+            }
+        };
+        result["error"] = json!({
+            "code": "command_failed",
+            "message": if status == 0 {
+                "Lore did not acknowledge a final push revision".into()
+            } else {
+                format!("native Lore command failed (Lore status {status})")
+            },
+            "retryable": false,
+            "nextAction": next_action,
+        });
         if push {
             result["error"]["outcome"] = json!("unknown");
             if let Some(receipt) = receipt {

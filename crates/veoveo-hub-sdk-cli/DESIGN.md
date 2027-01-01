@@ -248,6 +248,13 @@ Classify a standalone `factory wait` timeout as a retryable read. The caller
 can observe the same selection again. A `lore push --wait` can write and
 keeps the separate receipt and reconciliation rules for publication.
 
+An error result from Console or a missing Factory inventory leaves serving
+status unknown. Distinguish this observation failure from a reported build
+failure. Offer another read of the same selection and keep any acknowledged
+push non-retryable. Do not infer a cause from provider text or replay the
+operation. Check an error result carrying private text, malformed inventory,
+an explicit refusal and recovery with the same receipt.
+
 `VEOVEO_LORE_REMOTE` names the runtime's approved native server in a Computer.
 Standalone clients discover the selected Hub's server. `--lore-remote` can confirm
 that target or name an explicit loopback test endpoint. Hub repository discovery

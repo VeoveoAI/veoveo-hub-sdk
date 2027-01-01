@@ -608,6 +608,17 @@ pub async fn activity(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct MissingFactoryInventory;
+
+impl std::fmt::Display for MissingFactoryInventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Console could not confirm the Factory inventory. Serving status is unknown. Repeat the read without publishing again.")
+    }
+}
+
+impl std::error::Error for MissingFactoryInventory {}
+
 pub async fn wait_for_revision(
     client: &HubClient,
     push: &lore_client::PushReceipt,
@@ -636,7 +647,7 @@ fn serving_revision(
 ) -> Result<Option<Value>> {
     let repositories = factory["repositories"]
         .as_array()
-        .context("Console did not return a Factory inventory")?;
+        .context(MissingFactoryInventory)?;
     let Some(repository) = repositories
         .iter()
         .find(|repo| repo["id"] == push.repository)
@@ -790,17 +801,55 @@ async fn tool(client: &HubClient, name: &str, arguments: Value) -> Result<Value>
         .on_task(automation::record_task)
         .timeout(Duration::from_secs(90))
         .await?;
-    if result.is_error == Some(true) || result.structured_content.is_none() {
-        bail!("{name} did not return a successful structured result");
-    }
-    result
+    structured_result(name, result)
+}
+
+fn structured_result(name: &str, result: rmcp::model::CallToolResult) -> Result<Value> {
+    let value = result
         .structured_content
-        .context("the Hub tool returned no structured result")
+        .filter(|_| result.is_error != Some(true));
+    if name == "console__factory" {
+        return value
+            .filter(|v| v["repositories"].is_array())
+            .context(MissingFactoryInventory);
+    }
+    value.with_context(|| format!("{name} did not return a successful structured result"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_inventory_cannot_confirm_or_fail_a_deployment() {
+        let read =
+            |reply| structured_result("console__factory", serde_json::from_value(reply).unwrap());
+        let inventory = json!({"repositories":[]});
+        for reply in [
+            json!({"isError":true,"content":[{"type":"text","text":"private detail"}],
+                "structuredContent":inventory}),
+            json!({"content":[]}),
+            json!({"content":[],"structuredContent":{"repositories":false}}),
+        ] {
+            let error = read(reply).unwrap_err();
+            let report = automation::error_value(&error, true);
+            assert_eq!(report["retryable"], true);
+            assert!(report["message"].as_str().unwrap().contains("unknown"));
+            assert!(!report.to_string().contains("private detail"));
+            assert_eq!(automation::error_value(&error, false)["retryable"], false);
+        }
+        assert_eq!(
+            read(json!({"content":[],"structuredContent":inventory})).unwrap(),
+            inventory
+        );
+        let denial = veoveo_hub_sdk::client::CallError::Rejected {
+            code: -32600,
+            message: "private detail".into(),
+        };
+        let report = automation::error_value(&denial.into(), true);
+        assert_eq!(report["retryable"], false);
+        assert!(!report.to_string().contains("private detail"));
+    }
 
     #[test]
     fn deployment_wait_only_accepts_the_exact_serving_revision() {

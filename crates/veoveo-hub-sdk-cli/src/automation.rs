@@ -238,6 +238,13 @@ pub fn error_value(error: &anyhow::Error, read_only: bool) -> Value {
                 false,
             ),
         }
+    } else if error.is::<crate::platform::MissingFactoryInventory>() {
+        (
+            "command_failed",
+            error.to_string(),
+            "Check Console access and availability. Resume an existing push with veoveo factory wait using the same revision and link options.",
+            read_only,
+        )
     } else if error.chain().any(|cause| cause.is::<reqwest::Error>()) {
         (
             "command_failed",

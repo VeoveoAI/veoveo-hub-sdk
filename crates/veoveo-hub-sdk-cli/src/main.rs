@@ -1116,6 +1116,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adding_a_link_requires_an_exact_target_and_is_a_native_write() {
+        let repo = "ab".repeat(16);
+        let rev = "cd".repeat(32);
+        let parse = |id: &str, pin: &[&str]| {
+            Cli::try_parse_from(
+                ["veoveo", "lore", "link", "add", "mount", id, "/"]
+                    .into_iter()
+                    .chain(pin.iter().copied()),
+            )
+        };
+        for pin in [&[][..], &["--pin", "main"], &["--pin", "abcdef"]] {
+            assert!(parse(&repo, pin).is_err());
+        }
+        let pin = ["--pin", rev.as_str()];
+        assert!(parse("https://elsewhere.test/target", &pin).is_err());
+        let cli = parse(&repo, &pin).unwrap();
+        assert!(!cli.command.read_only());
+        let Command::Lore(args) = cli.command else {
+            panic!()
+        };
+        assert!(args.native_command() && args.uses_context());
+    }
+
+    #[test]
     fn observing_an_existing_push_is_retryable_but_publishing_is_not() {
         let revision = "ab".repeat(32);
         let wait = Cli::try_parse_from([

@@ -186,7 +186,7 @@ pub async fn capabilities(hub: &HubArgs, filter: Option<String>, schema: bool) -
     Ok(())
 }
 
-fn revision_id(value: &str) -> Result<String, String> {
+pub(crate) fn revision_id(value: &str) -> Result<String, String> {
     if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(value.to_ascii_lowercase())
     } else {

@@ -147,8 +147,20 @@ fn a_bound_checkout_refuses_another_hub_before_native_or_factory_requests() {
     .unwrap();
     scratch.json(&["lore", "--repository-path", "repo", "status", "--offline"]);
 
+    let repository = "ab".repeat(16);
+    let revision = "cd".repeat(32);
     for arguments in [
         &["lore", "push", "--wait"][..],
+        &[
+            "lore",
+            "link",
+            "add",
+            "mount",
+            &repository,
+            "/",
+            "--pin",
+            &revision,
+        ][..],
         &["lore", "login", "grpc://127.0.0.1:1"][..],
         &["factory", "status"][..],
     ] {
@@ -170,6 +182,9 @@ fn a_bound_checkout_refuses_another_hub_before_native_or_factory_requests() {
             "{result}"
         );
     }
+    assert!(!repo.join("mount").exists());
+    let status = scratch.json(&["lore", "--repository-path", "repo", "status", "--offline"]);
+    assert_eq!(status["events"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -534,6 +549,50 @@ mode = "local"
     );
     let repeated = lore(&["--repository-path", "source", "push"]);
     assert_eq!(repeated["push"], pushed["push"]);
+
+    let parent = format!("grpc://{address}/link-parent");
+    lore(&["init", "parent", "--remote", &parent]);
+    let refused = scratch.run(&[
+        "lore",
+        "--identity",
+        "fixture-author",
+        "--repository-path",
+        "parent",
+        "link",
+        "add",
+        "mount",
+        pushed["push"]["repository"].as_str().unwrap(),
+        "/",
+        "--pin",
+        &"ab".repeat(32),
+    ]);
+    assert!(!refused.status.success());
+    assert!(!scratch.0.join("parent/mount").exists());
+    let linked = lore(&[
+        "--repository-path",
+        "parent",
+        "link",
+        "add",
+        "mount",
+        pushed["push"]["repository"].as_str().unwrap(),
+        "/",
+        "--pin",
+        pushed["push"]["revision"].as_str().unwrap(),
+    ]);
+    let link = linked["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "link")
+        .unwrap();
+    assert_eq!(link["data"]["linkRepository"], pushed["push"]["repository"]);
+    assert_eq!(link["data"]["revision"], pushed["push"]["revision"]);
+    assert_eq!(link["data"]["linkPath"], "mount");
+    assert_eq!(
+        fs::read(scratch.0.join("parent/mount/original.txt")).unwrap(),
+        b"published fixture\n"
+    );
+
     let cloned = lore(&["clone", &remote, "checkout"]);
     assert_eq!(
         cloned["events"][0]["data"]["revision"],

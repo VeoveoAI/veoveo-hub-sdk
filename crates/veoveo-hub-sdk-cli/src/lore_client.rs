@@ -16,6 +16,7 @@ use lore::{
     interface::{
         LoreArray, LoreEvent, LoreEventCallback, LoreGlobalArgs, LoreSharedStoreMode, LoreString,
     },
+    link::{self, LoreLinkAddArgs},
     repository::{
         self, LoreRepositoryCloneArgs, LoreRepositoryCreateArgs, LoreRepositoryListArgs,
         LoreRepositoryStatusArgs,
@@ -36,6 +37,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use url::{Host, Url};
+use veoveo_hub_sdk::registration::RepositoryId;
 
 use crate::{
     HubArgs, SIGN_IN_CHECK_TIMEOUT, SignInRequired, automation, native_transport, platform,
@@ -94,6 +96,7 @@ impl LoreArgs {
                     remote: Some(_),
                     ..
                 }
+                | LoreCommand::Link(_)
                 | LoreCommand::Push { .. }
                 | LoreCommand::Sync { .. }
                 | LoreCommand::Status { offline: false, .. }
@@ -219,6 +222,9 @@ enum LoreCommand {
     /// List, create and switch native branches.
     #[command(subcommand)]
     Branch(BranchCommand),
+    /// Work with native repository links.
+    #[command(subcommand)]
+    Link(LinkCommand),
     /// Publish revisions to the configured native remote.
     Push {
         /// Defaults to the current branch.
@@ -285,6 +291,24 @@ struct SignInMode {
     headless: bool,
     json: bool,
     verified_issuer: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum LinkCommand {
+    /// Stage a pinned link without creating a branch in the target repository.
+    Add {
+        /// Mount point in this working tree.
+        path: PathBuf,
+        /// Exact repository ID on the checkout's native remote.
+        #[arg(value_parser = |value: &str| RepositoryId::parse(value))]
+        repository_id: RepositoryId,
+        /// Path in the target repository. Use / for its root.
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        source_path: String,
+        /// Full Lore revision of the target.
+        #[arg(long, value_parser = platform::revision_id)]
+        pin: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -501,6 +525,7 @@ fn native_connection(hub: &HubArgs, args: &LoreArgs) -> Result<NativePlan> {
         | LoreCommand::Init {
             remote: Some(_), ..
         }
+        | LoreCommand::Link(_)
         | LoreCommand::Push { .. }
         | LoreCommand::Sync { .. } => true,
         LoreCommand::Logout { issuer: None, .. } => true,
@@ -1571,6 +1596,25 @@ async fn run_working_tree(
             )
             .await
         }
+        LoreCommand::Link(LinkCommand::Add {
+            path,
+            repository_id,
+            source_path,
+            pin,
+        }) => {
+            link::add(
+                globals,
+                LoreLinkAddArgs {
+                    link: repository_id.to_string().into(),
+                    link_path: path_value(&working_dir.join(path))?,
+                    source_path: source_path.into(),
+                    pin: pin.into(),
+                    disable_branching: 1,
+                },
+                events,
+            )
+            .await
+        }
         LoreCommand::Push { branch: name, .. } => {
             branch::push(
                 globals,
@@ -1712,6 +1756,18 @@ impl Output {
                     "repository",
                     data,
                     format_args!("Created {} at {}", data.id, data.path.as_str()),
+                ),
+                LoreEvent::LinkChange(data) => state.record(
+                    json,
+                    "link",
+                    data,
+                    format_args!(
+                        "{:?}  {}  {} at {}",
+                        data.action,
+                        data.link_path.as_str(),
+                        data.link_repository,
+                        data.revision
+                    ),
                 ),
                 LoreEvent::RepositoryCloneEnd(data) => state.record(
                     json,

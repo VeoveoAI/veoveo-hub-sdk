@@ -198,10 +198,19 @@ and Console. The binary installs the Hub and Lore TLS profiles before using thos
 | `lore init [directory]` | Creates an offline repository and its ordinary working tree. An explicit `--remote <repository-url>` creates a native repository there and sets it as the working tree’s remote. |
 | `lore status`, `lore stage`, `lore commit`, `lore diff`, `lore history` | Runs native Lore repository operations in the current working tree or a tree named by `--repository-path`. Status and directory staging scan for files written outside Lore unless `--no-scan` is given. `lore stage` uses the checkout's approved native connection for any required metadata. Use `lore stage --offline` to stage from local data. Repositories with no remote stage locally. |
 | `lore branch list`, `create`, `switch` | Lists local or remote branches, creates and enters a new branch from the current working tree, or switches using Lore’s safeguards for pending changes. |
+| `lore link add <path> <repository-id> <source-path> --pin <revision>` | Stages a native link in the checkout. Supply the exact repository ID on its approved remote, an explicit source path (`/` for the root) and a full revision. Lore verifies the target and reports the staged link. Automatic branch creation is disabled. Commit and push remain separate. |
 | `lore push`, `lore sync` | Publishes or synchronizes an ordinary working tree through its native Lore remote. |
 | `lore activity`, `lore access` | Reads pushes with Repo's `activity` tool and repository grants with Console's `repository_access` tool. |
 | `factory list`, `status`, `logs`, `watch`, `select` | Dispatches to the matching existing Console tool through the caller’s MCP profile and permissions. |
 | `computer status`, `computer restart` | Calls Console's `computer` tool on the selected profile. Hub admits bearer requests through its configured Computer profile. A refused tool result identifies the selected profile and points to the signed-in owner's status page. The CLI keeps provider details private and never retries with a different profile. A restart requires the explicit restart command. |
+
+Link creation uses the checkout's ordinary native connection. A missing pin, a
+different Hub or a refused target stops the command. A timeout leaves the
+outcome uncertain. Inspect native status before retrying. Use online status
+for a new link because its metadata may be absent from the offline store.
+Check that a permitted
+link reports its exact repository and revision, that an invalid pin or Hub
+mismatch leaves the tree untouched, and that staging creates no Factory selection.
 
 Factory status and logs can infer repository and branch from a native checkout, and
 watch can infer its repository. Explicit identifiers take precedence. `factory select

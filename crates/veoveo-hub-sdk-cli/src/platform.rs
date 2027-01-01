@@ -686,16 +686,31 @@ fn serving_revision(
             );
         }
     }
-    if let Some(branch) = branch.filter(|branch| branch["latest"] == push.revision)
-        && let Some(state @ ("no_run" | "name_refused" | "prepare_failed" | "links_failed")) =
-            branch["state"].as_str()
-    {
-        bail!(
-            "Factory reports {state}: {}",
-            branch["message"]
-                .as_str()
-                .unwrap_or("see veoveo factory status")
-        );
+    if let Some(branch) = branch.filter(|branch| branch["latest"] == push.revision) {
+        match (branch["state"].as_str(), &runner.link) {
+            (Some("links_failed"), Some(link)) => {
+                if branch["linkFailures"].as_array().is_some_and(|failures| {
+                    failures.iter().any(|failure| {
+                        failure["link"] == link.as_str() && failure["revision"] == push.revision
+                    })
+                }) {
+                    bail!(
+                        "Factory reports links_failed for {} at program revision {}. Inspect linkFailures with veoveo --json factory list.",
+                        link.as_str(),
+                        push.revision
+                    );
+                }
+            }
+            (Some(state @ ("no_run" | "name_refused" | "prepare_failed" | "links_failed")), _) => {
+                bail!(
+                    "Factory reports {state}: {}",
+                    branch["message"]
+                        .as_str()
+                        .unwrap_or("see veoveo factory status")
+                );
+            }
+            _ => {}
+        }
     }
     if repository.get("watch").is_some_and(Value::is_null) {
         bail!(
@@ -872,6 +887,43 @@ mod tests {
         assert!(check(&inventory).unwrap().is_none());
         inventory["repositories"][0]["instances"][0] = instance("second", "content");
         assert!(check(&inventory).is_err());
+    }
+
+    #[test]
+    fn a_failed_link_does_not_decide_another_runners_wait() {
+        let receipt = lore_client::PushReceipt {
+            repository: "p".into(),
+            branch: "review".into(),
+            revision: "program".into(),
+        };
+        let runner = RunnerExpectation {
+            link: Some(veoveo_hub_sdk::hub::LinkName::parse("second").unwrap()),
+            linked_revision: Some("content".into()),
+        };
+        let mut inventory = json!({"repositories":[{"id":"p","branches":[{
+            "name":"review","latest":"program","state":"links_failed",
+            "linkFailures":[{"link":"first","revision":"program","message":"private detail"}]
+        }],"instances":[]} ]});
+        let check = |v: &Value| serving_revision(v, &receipt, &runner);
+        assert!(check(&inventory).unwrap().is_none());
+        assert!(serving_revision(&inventory, &receipt, &RunnerExpectation::default()).is_err());
+        inventory["repositories"][0]["instances"] = json!([{
+            "branch":"review","link":"second","detail":{"status":{
+                "servingRevision":"program","runner":{"link":"second","servingLinkedRevision":"content"}
+            }}
+        }]);
+        assert!(check(&inventory).unwrap().is_some());
+        inventory["repositories"][0]["instances"] = json!([]);
+        inventory["repositories"][0]["branches"][0]["linkFailures"] = Value::Null;
+        assert!(check(&inventory).unwrap().is_none());
+        inventory["repositories"][0]["branches"][0]["linkFailures"] =
+            json!([{"link":"second","revision":"old","message":"private detail"}]);
+        assert!(check(&inventory).unwrap().is_none());
+        inventory["repositories"][0]["branches"][0]["linkFailures"][0]["revision"] =
+            json!("program");
+        let error = check(&inventory).unwrap_err().to_string();
+        assert!(error.contains("second") && error.contains("program"));
+        assert!(!error.contains("private detail"));
     }
 
     #[test]

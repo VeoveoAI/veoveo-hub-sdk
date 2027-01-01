@@ -234,6 +234,13 @@ observes the acknowledged revision without publishing again. Both commands accep
 link and program in Console's Factory inventory. Require that runner's
 `servingLinkedRevision` alongside its `servingRevision`. A matching applied
 revision, another runner or a superseding push cannot end the wait successfully.
+A branch can report `links_failed` while another runner is still building or
+already serving. For a linked wait, only a failure in `linkFailures` for the
+requested link and program revision can end the wait on that evidence.
+Report the link and revision without copying a provider's error body. Check
+that missing, stale and sibling failures leave the wait pending, the exact
+pair succeeds despite a failed sibling, and the failed link is refused.
+Standalone waits still report a branch failure. Neither wait changes a watch.
 A standalone wait cannot select a link. Treat missing evidence as unresolved
 and reject duplicate matches. Exercise these cases with conflicting records
 and a successful control. An interrupted wait preserves the original receipt.

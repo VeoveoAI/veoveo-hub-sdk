@@ -270,12 +270,20 @@ fn host_supplies_capabilities_and_document_descriptors_from_construction() {
     assert!(setup.server_config().capabilities.resources.is_some());
     assert!(setup.server_config().capabilities.completions.is_some());
     assert!(setup.server_config().capabilities.tools.is_some());
-    assert_eq!(setup.resources().len(), 8);
-    assert!(
+    assert_eq!(
         setup
             .resources()
-            .windows(2)
-            .all(|pair| pair[0].address() < pair[1].address())
+            .iter()
+            .map(|resource| resource.address().as_str())
+            .collect::<Vec<_>>(),
+        [
+            "independent://contract",
+            "independent://docs",
+            "independent://docs/agents",
+            "independent://docs/design",
+            "independent://listings/first",
+            "independent://listings/other/second",
+        ]
     );
     assert!(
         setup

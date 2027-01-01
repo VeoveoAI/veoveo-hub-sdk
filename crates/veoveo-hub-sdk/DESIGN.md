@@ -87,6 +87,11 @@ Only the script tool's registered validator link establishes Rhai hosting.
 A reader distinguishes an unrelated resource from a malformed or unsupported
 publication and preserves incomplete coverage in the latter case.
 
+Check the exact sorted addresses from setup, including host documents and
+every declared root. Read the advertised roots through MCP and compare their
+payloads with the typed metadata. An independent publication alone must leave
+the script and definitions capabilities absent.
+
 Each `skills` call accepts a table rendered by Core's `veoveo_skills::build::render`.
 Compile-time validation and embedding keep runtime filesystem access out of
 the server. Public guidance uses document access. Caller-specific packages

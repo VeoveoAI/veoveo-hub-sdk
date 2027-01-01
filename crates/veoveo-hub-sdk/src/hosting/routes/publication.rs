@@ -57,9 +57,9 @@ impl<D: DomainServer> RoutesBuilder<D> {
             let mut descriptor =
                 Resource::new(address, format!("{} · {}", P::AUTHORITY, checked.path()))
                     .with_mime_type("application/json");
-            let mut meta = rmcp::model::MetaObject::new();
+            let mut meta = MetaObject::new();
             meta.insert(key.into(), value);
-            meta.insert(SOURCE.into(), serde_json::Value::Bool(true));
+            meta.insert(SOURCE.into(), Value::Bool(true));
             descriptor.meta = Some(meta);
             descriptor
         })

@@ -215,7 +215,7 @@ async fn skills_reports_a_later_page_failure_and_keeps_grant_omissions_silent() 
 
 #[derive(Clone)]
 struct RepositoryAndFactory {
-    factory: Value,
+    factory: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl ServerHandler for RepositoryAndFactory {
@@ -250,9 +250,7 @@ impl ServerHandler for RepositoryAndFactory {
                     ]
                 })
             }
-            "console__factory" if arguments.get("scope") == Some(&json!("own")) => {
-                self.factory.clone()
-            }
+            "console__factory" if arguments.get("scope") == Some(&json!("own")) => (self.factory)(),
             "console__computer" if arguments.is_empty() => {
                 json!({"computer": "fixture", "sandbox": "ready", "updated": {"from": "v1", "to": "v2"}})
             }
@@ -284,26 +282,9 @@ impl ServerHandler for RepositoryAndFactory {
     }
 }
 
-#[tokio::test]
-async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint() {
-    let factory = json!({
-        "caller": "fixture-principal",
-        "routes": [],
-        "repositories": [{
-            "id": "0123456789abcdef0123456789abcdef",
-            "title": "Fixture models",
-            "server": "sim",
-            "instances": [{
-                "branch": "main",
-                "link": null,
-                "health": "healthy",
-                "detail": null
-            }]
-        }],
-        "people": [{"name": "fixture-private-person"}]
-    });
+async fn serve_factory(factory: impl Fn() -> Value + Send + Sync + 'static) -> String {
     let served = RepositoryAndFactory {
-        factory: factory.clone(),
+        factory: Arc::new(factory),
     };
     let service = StreamableHttpService::new(
         move || Ok(served.clone()),
@@ -330,6 +311,92 @@ async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint()
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
+
+    origin
+}
+
+#[tokio::test]
+async fn factory_wait_checks_the_selected_runner_near_the_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let repository = "0123456789abcdef0123456789abcdef";
+    let program = "ab".repeat(32);
+    let linked = "cd".repeat(32);
+    let origin = serve_factory({
+        let program = program.clone();
+        let linked = linked.clone();
+        move || {
+            let stale = count.fetch_add(1, Ordering::Relaxed) < 2;
+            let content = if stale { "ef".repeat(32) } else { linked.clone() };
+            json!({"repositories":[{"id":repository,"instances":[{
+                "branch":"main","link":"second","detail":{"status":{
+                    "appliedRevision":program,"servingRevision":program,
+                    "runner":{"link":"second","linkedRevision":linked,"servingLinkedRevision":content}
+                }}
+            }]}]})
+        }
+    }).await;
+    let command = |revision: &str, seconds: &str| {
+        in_a_computer(
+            &origin,
+            &[
+                "--json",
+                "factory",
+                "wait",
+                repository,
+                "main",
+                "--revision",
+                &program,
+                "--link",
+                "second",
+                "--linked-revision",
+                revision,
+                "--seconds",
+                seconds,
+            ],
+        )
+    };
+
+    // The normal two and four second sleeps would consume this entire wait.
+    let ready = command(&linked, "6").output().await.unwrap();
+    let result: Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert!(ready.status.success(), "{result}");
+    assert_eq!(result["runner"]["servingLinkedRevision"], linked);
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+
+    let stale = command(&"ef".repeat(32), "1").output().await.unwrap();
+    let result: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert!(!stale.status.success());
+    assert_eq!(result["error"]["code"], "timeout");
+    assert_eq!(result["error"]["retryable"], true);
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
+async fn repositories_and_factory_keep_the_computer_bearer_on_the_mcp_endpoint() {
+    let factory = json!({
+        "caller": "fixture-principal",
+        "routes": [],
+        "repositories": [{
+            "id": "0123456789abcdef0123456789abcdef",
+            "title": "Fixture models",
+            "server": "sim",
+            "instances": [{
+                "branch": "main",
+                "link": null,
+                "health": "healthy",
+                "detail": null
+            }]
+        }],
+        "people": [{"name": "fixture-private-person"}]
+    });
+    let origin = serve_factory({
+        let factory = factory.clone();
+        move || factory.clone()
+    })
+    .await;
 
     let login = in_a_computer(&origin, &["--json", "--non-interactive", "login"])
         .output()

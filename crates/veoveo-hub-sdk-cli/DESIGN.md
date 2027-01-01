@@ -228,6 +228,14 @@ revision cannot satisfy that wait. The wait uses bounded backoff, includes the p
 receipt in JSON, and reports matching failures or a timeout. No command implicitly
 changes a repository's watch or route selection.
 
+For both wait commands, use the same monotonic deadline for inventory reads
+and backoff. Shorten a long sleep near the deadline to leave time for a
+fresh Console answer. Keep the initial polling interval as a lower bound
+so a slow or silent deployment cannot cause a burst of requests. Check a
+matching serving pair appearing late, a stale pair throughout the wait and
+expiry before another read fits. A deadline never proves success or failure
+of the deployment.
+
 `factory select` sends the caller's choice once through Console. Confirm it
 only when the successful receipt names the requested server and branch.
 Clearing a selection requires an explicit null branch in the receipt.

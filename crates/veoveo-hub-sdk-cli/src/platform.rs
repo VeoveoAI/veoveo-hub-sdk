@@ -641,14 +641,19 @@ pub async fn wait_for_revision(
     runner: &RunnerExpectation,
     timeout: Duration,
 ) -> Result<Value> {
-    tokio::time::timeout(timeout, async {
-        let mut delay = Duration::from_secs(2);
+    const FIRST_POLL: Duration = Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::time::timeout_at(deadline, async {
+        let mut delay = FIRST_POLL;
         loop {
             let factory = tool(client, "console__factory", json!({"scope": "own"})).await?;
             if let Some(status) = serving_revision(&factory, push, runner)? {
                 return Ok(status);
             }
-            tokio::time::sleep(delay).await;
+            // Leave time to observe a late transition without polling faster
+            // than at startup. The same deadline bounds the sleep and the read.
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(delay.min((remaining / 2).max(FIRST_POLL))).await;
             delay = (delay * 2).min(Duration::from_secs(15));
         }
     })

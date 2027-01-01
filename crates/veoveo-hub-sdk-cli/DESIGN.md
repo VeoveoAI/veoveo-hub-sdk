@@ -215,6 +215,9 @@ revision, another runner or a superseding push cannot end the wait successfully.
 A standalone wait cannot select a link. Treat missing evidence as unresolved
 and reject duplicate matches. Exercise these cases with conflicting records
 and a successful control. An interrupted wait preserves the original receipt.
+Classify a standalone `factory wait` timeout as a retryable read. The caller
+can observe the same selection again. A `lore push --wait` can write and
+keeps the separate receipt and reconciliation rules for publication.
 
 `VEOVEO_LORE_REMOTE` names the runtime's approved native server in a Computer.
 Standalone clients discover the selected Hub's server. `--lore-remote` can confirm

@@ -412,6 +412,7 @@ impl Command {
             | Self::Factory(
                 platform::FactoryCommand::List { .. }
                 | platform::FactoryCommand::Status { .. }
+                | platform::FactoryCommand::Wait { .. }
                 | platform::FactoryCommand::Logs { .. },
             )
             | Self::Hub(
@@ -1113,6 +1114,35 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observing_an_existing_push_is_retryable_but_publishing_is_not() {
+        let revision = "ab".repeat(32);
+        let wait = Cli::try_parse_from([
+            "veoveo",
+            "factory",
+            "wait",
+            "repo",
+            "branch",
+            "--revision",
+            &revision,
+            "--link",
+            "lab",
+            "--linked-revision",
+            &revision,
+        ])
+        .unwrap();
+        let push = Cli::try_parse_from(["veoveo", "lore", "push", "--wait"]).unwrap();
+        let timeout = anyhow::Error::new(automation::DeadlineExceeded);
+        assert_eq!(
+            automation::error_value(&timeout, wait.command.read_only())["retryable"],
+            true
+        );
+        assert_eq!(
+            automation::error_value(&timeout, push.command.read_only())["retryable"],
+            false
+        );
+    }
 
     #[test]
     fn coverage_keeps_items_distinct_from_completeness() {

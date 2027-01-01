@@ -5,8 +5,9 @@ use axum::{Router, http::StatusCode, response::IntoResponse};
 use rmcp::{
     ServerHandler,
     model::{
-        CreateTaskResult, ErrorData, ListSkillsResult, PaginatedRequestParams,
-        ReadResourceResponse, ServerCapabilities, ServerConfig, Task, TaskStatus,
+        CacheScope, CreateTaskResult, ErrorData, ListSkillsResult, ListToolsResult,
+        PaginatedRequestParams, ReadResourceResponse, ResultType, ServerCapabilities, ServerConfig,
+        Task, TaskStatus,
     },
     service::{RequestContext, RoleServer, SubscriptionContext},
     transport::streamable_http_server::StreamableHttpService,
@@ -130,6 +131,39 @@ impl ServerHandler for Source {
                 .enable_skills()
                 .build(),
         )
+    }
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let state = self.value.load(Ordering::SeqCst);
+        let (tools, next_cursor) = match request.and_then(|page| page.cursor).as_deref() {
+            None => (vec![], Some("next".to_owned())),
+            Some("next") if state == 2 => (vec![], None),
+            Some("next") if state < 2 => {
+                let kind = if state == 0 { "string" } else { "integer" };
+                (
+                    vec![Tool::new(
+                        "example__read",
+                        "Example",
+                        rmcp::object!({
+                            "type": "object", "properties": {"key": {"type": kind}}
+                        }),
+                    )],
+                    None,
+                )
+            }
+            _ => return Err(ErrorData::invalid_params("continuation refused", None)),
+        };
+        Ok(ListToolsResult {
+            tools,
+            next_cursor,
+            result_type: Some(ResultType::COMPLETE),
+            ttl_ms: Some(60_000),
+            cache_scope: Some(CacheScope::Private),
+            meta: None,
+        })
     }
     async fn list_skills(
         &self,
@@ -312,6 +346,34 @@ async fn bounded<T>(work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), work)
         .await
         .expect("observation fixture exceeded one minute")
+}
+
+#[tokio::test]
+async fn a_reused_client_rechecks_cacheable_pages_without_a_listener() {
+    let fixture = Fixture::new(Fault::None).await;
+    let client = &fixture.client;
+    for (state, kind) in [(0, "string"), (1, "integer")] {
+        fixture.source.value.store(state, Ordering::SeqCst);
+        let result = bounded(client.tools()).await.unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].name, "example__read");
+        assert_eq!(
+            result.items[0].input_schema["properties"]["key"]["type"],
+            kind
+        );
+    }
+    fixture.source.value.store(2, Ordering::SeqCst);
+    assert!(bounded(client.tools()).await.unwrap().items.is_empty());
+    fixture.source.value.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        bounded(client.tools()).await,
+        Err(CallError::Catalog(CatalogError::Request {
+            operation: "tools/list",
+            ..
+        }))
+    ));
+    assert_eq!(fixture.source.listens.load(Ordering::SeqCst), 0);
+    assert_eq!(client.inner.connections.lock().await.len(), 1);
 }
 
 #[tokio::test]

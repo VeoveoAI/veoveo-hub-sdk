@@ -876,7 +876,18 @@ for its Task like a typed call and resolves with the tool result, error results
 included. `read_resource` reads an address, and `tools`, `resources`,
 `resource_templates`, `prompts` and `skills_listing` list the profile's catalog through
 `client::catalog`, which follows at most 1,024 pages and 16,384 items within 30 seconds
-and reports the discovery failures the Hub attached to any page. The catalog retry
+and reports the discovery failures the Hub attached to any page.
+
+`HubClient` reuses its network connection, including on a delegated listing.
+It disables rmcp response reuse on those connections. Each explicit read and
+each catalog page therefore reaches Hub for current admission even if a list
+change was missed. A failed refresh cannot return a stale response. Hub retains
+its own admission and upstream cache policies. Check a reused connection without
+a subscription against a cacheable empty first page and a populated continuation.
+A schema change under the same name, withdrawal and a refused continuation must
+be visible immediately on the next walk without reconnecting.
+
+The catalog retry
 for a refused bearer applies to Skills too. These profile-wide
 requests carry the caller's own bearer, which a server's calls for its caller do not
 have. `read_resource_from(provider, uri)` reads one provider's resource by its address

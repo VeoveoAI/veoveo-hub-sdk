@@ -59,7 +59,7 @@ use rmcp::{
         ProtocolVersion, ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents,
         ResourceTemplate, ServerNotification, Skill, SubscriptionFilter, TaskPayload, Tool,
     },
-    service::{RunningService, ServiceError, Subscription},
+    service::{ClientCacheConfig, RunningService, ServiceError, Subscription},
     transport::{
         StreamableHttpClientTransport,
         streamable_http_client::{
@@ -594,7 +594,7 @@ impl HubClient {
             JsonObject::new(),
         );
         let config = ClientConfig::new(capabilities, self.inner.implementation.clone());
-        config
+        let service = config
             .serve_with_lifecycle(
                 transport,
                 ClientLifecycleMode::Discover {
@@ -602,7 +602,14 @@ impl HubClient {
                 },
             )
             .await
-            .map_err(Box::new)
+            .map_err(Box::new)?;
+        // A reused peer may have missed an invalidation. Let Hub admit every page
+        // and read, including after a transport error, without dropping the peer.
+        service
+            .peer()
+            .set_response_cache_config(ClientCacheConfig::disabled())
+            .await;
+        Ok(service)
     }
 
     async fn send<R: ToolCall>(
